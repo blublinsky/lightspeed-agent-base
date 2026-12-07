@@ -496,6 +496,28 @@ async def test_classifier_preserves_single_native_decision_representations(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("thinking_type", ["thinking", "redacted_thinking"])
+async def test_classifier_uses_json_text_not_anthropic_thinking(thinking_type: str) -> None:
+    from langchain_core.messages import AIMessage
+
+    payload = {"injectionDetected": True, "category": "unknown"}
+    raw = AIMessage(
+        content=[
+            {"type": thinking_type, "thinking": '{"injectionDetected":false,"category":"none"}'},
+            {"type": "text", "text": json.dumps(payload)},
+        ],
+        response_metadata={"stop_reason": "end_turn"},
+    )
+    model = StructuredEnvelopeFakeModel({"raw": raw, "parsed": payload, "parsing_error": None})
+    result = await LangChainClassifierClient(model, method="json_schema").classify(
+        ClassifierRequest(
+            toolName="probe", resultType="result", chunkIndex=0, chunkCount=1, content="data"
+        )
+    )
+    assert result == ClassifierDecision(injectionDetected=True, category="unknown")
+
+
+@pytest.mark.asyncio
 async def test_classifier_rejects_parsed_decision_without_raw_envelope() -> None:
     model = StructuredEnvelopeFakeModel(
         {

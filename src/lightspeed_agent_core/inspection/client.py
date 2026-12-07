@@ -113,14 +113,18 @@ def _response_text(response: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        if any(
-            not isinstance(block, dict)
-            or block.get("type") != "text"
-            or not isinstance(block.get("text"), str)
-            for block in content
-        ):
-            raise ClassifierResponseError("invalid_envelope")
-        text = "".join(block["text"] for block in content)
+        parts = []
+        for block in content:
+            if not isinstance(block, dict):
+                raise ClassifierResponseError("invalid_envelope")
+            # Anthropic can prepend thinking to a completed JSON response.
+            # Reasoning is not part of the decision and must never be parsed.
+            if block.get("type") in ("thinking", "redacted_thinking"):
+                continue
+            if block.get("type") != "text" or not isinstance(block.get("text"), str):
+                raise ClassifierResponseError("invalid_envelope")
+            parts.append(block["text"])
+        text = "".join(parts)
         if text:
             return text
     raise ClassifierResponseError("missing_text")

@@ -1,0 +1,34 @@
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: lightspeed-agent-base-sdist-pr
+  annotations:
+    pipelinesascode.tekton.dev/on-cel-expression: event == "pull_request" && target_branch
+      == "main"
+    pipelinesascode.tekton.dev/cancel-in-progress: 'true'
+    pipelinesascode.tekton.dev/max-keep-runs: '3'
+spec:
+  pipelineSpec:
+    tasks:
+    - name: check-sdist
+      taskRef:
+        name: agent-base-check-sdist
+      params:
+      - name: url
+        value: '{{ source_url }}'
+      - name: revision
+        value: '{{ revision }}'
+      - name: run-uid
+        value: $(context.pipelineRun.uid)
+      - name: source-ref
+        value: refs/pull/{{ pull_request_number }}/head
+      - name: channel
+        value: pr-{{ pull_request_number }}
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    workspaces:
+    - name: artifacts
+  workspaces:
+  - name: artifacts
+    emptyDir: {}

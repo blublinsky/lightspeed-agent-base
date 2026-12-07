@@ -1,0 +1,88 @@
+name: Publish sdist
+
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'openshift/lightspeed-agent-base'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release version
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          git show "$BEFORE:pyproject.toml" > "$RUNNER_TEMP/previous-project.toml"
+          python3 - "$RUNNER_TEMP/previous-project.toml" <<'PY'
+          import os
+          import runpy
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          previous = tomllib.loads(Path(sys.argv[1]).read_text())["project"]["version"]
+          current = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          if current != previous:
+              runpy.run_path("scripts/prepare-release.py")["next_version"](previous, current)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  print(f"version={current}", file=output)
+          PY
+      - uses: astral-sh/setup-uv@v6
+        if: steps.version.outputs.version != ''
+        with:
+          version: '0.8.22'
+      - name: Verify exact sdist
+        if: steps.version.outputs.version != ''
+        run: make check-sdist
+      - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.version != ''
+        with:
+          name: verified-sdist
+          path: dist/lightspeed_agent_base-${{ steps.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    if: needs.build.outputs.version != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-sdist
+          path: dist
+      - name: Tag and publish verified sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
+          fi
+          python3 scripts/publish-sdist.py "$tag" "$GITHUB_SHA" \
+            "dist/lightspeed_agent_base-$VERSION.tar.gz"

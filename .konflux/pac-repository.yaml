@@ -1,0 +1,8 @@
+# Tenant-admin registration for source-based PR CI; this does not create an image.
+apiVersion: pipelinesascode.tekton.dev/v1alpha1
+kind: Repository
+metadata:
+  name: lightspeed-agent-base
+  namespace: crt-nshift-lightspeed-tenant
+spec:
+  url: https://github.com/openshift/lightspeed-agent-base

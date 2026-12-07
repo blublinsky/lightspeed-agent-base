@@ -21,11 +21,6 @@ dependencies = [
     "langchain-core>=1.6.6,<2",
     "langgraph>=1,<2",
     "langchain-mcp-adapters>=0.3.0",
-]
-
-[project.optional-dependencies]
-# Anthropic, Bedrock Anthropic, and Vertex integrations.
-deepagents = [
     "anthropic<1",
     "botocore>=1.31.57,<2",
     "google-auth>=2,<3",
@@ -33,24 +28,24 @@ deepagents = [
     "langchain-google-genai>=4.4.0",
     "langchain-google-vertexai>=3.2.5",
     "langchain-aws>=1.6.2",
-]
-openai = [
     "openai>=2.45.0,<4",
-    "botocore>=1.31.57,<2",
-    "langchain-aws>=1.6.2",
     "azure-core>=1.31.0",
     "azure-identity>=1.21.0",
     "aiohttp<4",
     "langchain-openai>=1.7.2",
 ]
-all = ["lightspeed-agent-base[deepagents,openai]"]
+
+[project.optional-dependencies]
 dev = [
-    "lightspeed-agent-base[all]",
     "opentelemetry-sdk>=1.33.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.33.0",
     "pytest>=9.0.3",
     "pytest-asyncio>=1.3.0",
     "pytest-cov>=7.0.0",
     "pytest-timeout>=2.4.0",
+    "mcp>=1.24.0,<2",
+    "PyYAML>=6.0.0",
+    "uvicorn>=0.31.1",
     "mypy>=1.20.2",
     "ruff>=0.15.12",
 ]
@@ -72,6 +67,9 @@ constraint-dependencies = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/lightspeed_agent_core"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "pyproject.toml", "README.md", "LICENSE", "uv.lock"]
 
 [tool.ruff]
 line-length = 100

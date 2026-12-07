@@ -1,0 +1,104 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: agent-base-check-sdist
+spec:
+  params:
+  - name: url
+  - name: revision
+  - name: run-uid
+    type: string
+  - name: channel
+    type: string
+  - name: source-ref
+    type: string
+  steps:
+  - name: build
+    image: ghcr.io/astral-sh/uv:0.8.22-python3.12-bookworm@sha256:347a10b34f9dd5a8ebb6378bc5f3ba2c003ea7e53d4f51a99a01728197c495e4
+    env:
+    - name: SOURCE_URL
+      value: $(params.url)
+    - name: SOURCE_REVISION
+      value: $(params.revision)
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      export HOME=/tmp/home UV_CACHE_DIR=/tmp/uv-cache
+      mkdir -p "$HOME"
+      git init -q /tmp/source
+      cd /tmp/source
+      git fetch --quiet --depth=1 "$SOURCE_URL" "$SOURCE_REVISION"
+      git checkout --quiet --detach FETCH_HEAD
+      [[ "$(git rev-parse HEAD)" == "$SOURCE_REVISION" ]]
+      make check-sdist
+      cd dist
+      shopt -s nullglob
+      archives=(lightspeed_agent_base-*.tar.gz)
+      [[ ${#archives[@]} -eq 1 ]]
+      cp -- "${archives[0]}" /workspace/konflux-artifacts/
+      sha256sum -- "${archives[0]}" | cut -d ' ' -f 1 | tr -d '\n' > "$(step.results.sha256.path)"
+    results:
+    - name: sha256
+      type: string
+  - name: push-artifacts
+    ref:
+      resolver: git
+      params:
+      - name: url
+        value: https://github.com/konflux-ci/tekton-integration-catalog.git
+      - name: revision
+        value: main
+      - name: pathInRepo
+        value: stepactions/secure-push-oci/0.1/secure-push-oci.yaml
+    params:
+    - name: workdir-path
+      value: /workspace/konflux-artifacts
+    - name: oci-ref
+      value: quay.io/openshift-lightspeed/ols-operator-artifacts:agent-base-sdist-run-$(params.run-uid)
+    - name: credentials-volume-name
+      value: ols-konflux-artifacts-bot-creds
+    - name: always-pass
+      value: 'false'
+  - name: update-test-sdist
+    image: quay.io/konflux-qe-incubator/konflux-qe-tools:latest
+    env:
+    - name: SOURCE_REVISION
+      value: $(params.revision)
+    - name: RUN_UID
+      value: $(params.run-uid)
+    - name: SOURCE_REF
+      value: $(params.source-ref)
+    - name: CHANNEL
+      value: $(params.channel)
+    - name: EXPECTED_SHA256
+      value: $(steps.build.results.sha256)
+    volumeMounts:
+    - name: ols-konflux-artifacts-bot-creds
+      mountPath: /home/tool-box/.docker/config.json
+      subPath: oci-storage-dockerconfigjson
+      readOnly: true
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      cd /workspace/konflux-artifacts
+      shopt -s nullglob
+      archives=(lightspeed_agent_base-*.tar.gz)
+      [[ ${#archives[@]} -eq 1 ]]
+      [[ $(sha256sum -- "${archives[0]}" | cut -d ' ' -f 1) == "$EXPECTED_SHA256" ]]
+      head=$(git ls-remote --exit-code https://github.com/openshift/lightspeed-agent-base "$SOURCE_REF")
+      if [[ "${head%%$'\t'*}" != "$SOURCE_REVISION" ]]; then
+          echo "A newer commit exists; leaving agent-base-sdist-$CHANNEL unchanged."
+          exit 0
+      fi
+      repo=quay.io/openshift-lightspeed/ols-operator-artifacts
+      auth=/home/tool-box/.docker/config.json
+      digest=$(oras resolve --registry-config "$auth" "$repo:agent-base-sdist-run-$RUN_UID")
+      oras tag --registry-config "$auth" "$repo@$digest" "agent-base-sdist-$CHANNEL"
+      printf 'Tested PR sdist (%s): %s@%s\n' "$SOURCE_REVISION" "$repo" "$digest"
+  workspaces:
+  - name: artifacts
+    mountPath: /workspace/konflux-artifacts
+  volumes:
+  - name: ols-konflux-artifacts-bot-creds
+    secret:
+      secretName: ols-konflux-artifacts-bot

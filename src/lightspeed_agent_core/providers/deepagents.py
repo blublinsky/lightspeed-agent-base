@@ -78,6 +78,7 @@ class DeepAgentsFilesystemPolicy:
     startup_input_dir: Path
     artifacts_dir: Path
     inherit_shell_env: bool
+    allow_host_tools: bool = True
 
 
 def _has_skills(cwd: str) -> bool:
@@ -919,7 +920,12 @@ class DeepAgentsProvider(AgentProvider):
         parent_context = otel_context.get_current()
 
         from deepagents import create_deep_agent
-        from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
+        from deepagents.backends import (
+            CompositeBackend,
+            FilesystemBackend,
+            LocalShellBackend,
+            StateBackend,
+        )
         from langgraph.errors import GraphRecursionError
 
         from lightspeed_agent_core.inspection.tool_data import _wrap_tool_output
@@ -1009,27 +1015,34 @@ class DeepAgentsProvider(AgentProvider):
             self._model_route.model_parameters, options.reasoning_config
         )
         try:
-            local_backend = LocalShellBackend(
-                root_dir=options.cwd,
-                virtual_mode=False,
-                inherit_env=self._filesystem.inherit_shell_env,
-                max_output_bytes=MAX_TOOL_RETURN_CHARS,
-            )
-            skills_root = str(local_backend.cwd)
-            # SDK-native skills layout: the skills root is a virtual CompositeBackend
-            # route, so file tools advertise /skills/<name>/... while the SDK's
-            # FilesystemMiddleware injects the virtual-to-host path mapping that the
-            # shell needs (deepagents #3050/#3762 pattern). The default backend keeps
-            # physical paths for general work; artifacts stay in the agent home.
-            skills_backend = FilesystemBackend(root_dir=skills_root, virtual_mode=True)
-            input_route, input_backend, input_permissions = _startup_input_isolation(
-                str(self._filesystem.startup_input_dir)
-            )
-            backend = CompositeBackend(
-                default=local_backend,
-                routes={"/skills/": skills_backend, input_route: input_backend},
-                artifacts_root=str(self._filesystem.artifacts_dir),
-            )
+            skills_root = None
+            input_permissions: list[Any] = []
+            backend: CompositeBackend | StateBackend
+            if self._filesystem.allow_host_tools:
+                local_backend = LocalShellBackend(
+                    root_dir=options.cwd,
+                    virtual_mode=False,
+                    inherit_env=self._filesystem.inherit_shell_env,
+                    max_output_bytes=MAX_TOOL_RETURN_CHARS,
+                )
+                skills_root = str(local_backend.cwd)
+                # SDK-native skills layout: the skills root is a virtual CompositeBackend
+                # route, so file tools advertise /skills/<name>/... while the SDK's
+                # FilesystemMiddleware injects the virtual-to-host path mapping that the
+                # shell needs (deepagents #3050/#3762 pattern). The default backend keeps
+                # physical paths for general work; artifacts stay in the agent home.
+                skills_backend = FilesystemBackend(root_dir=skills_root, virtual_mode=True)
+                input_route, input_backend, input_permissions = _startup_input_isolation(
+                    str(self._filesystem.startup_input_dir)
+                )
+                backend = CompositeBackend(
+                    default=local_backend,
+                    routes={"/skills/": skills_backend, input_route: input_backend},
+                    artifacts_root=str(self._filesystem.artifacts_dir),
+                )
+            else:
+                # No host filesystem or subprocess tools in credential-bearing runners.
+                backend = StateBackend()
 
             instruction = TOOL_DATA_TRUST_INSTRUCTION.strip()
             subagent_spec = {**GENERAL_PURPOSE_SUBAGENT}
@@ -1156,7 +1169,7 @@ class DeepAgentsProvider(AgentProvider):
             agent_kwargs["middleware"] = [inspection_middleware, summarization_middleware]
             subagent_spec["middleware"] = [inspection_middleware, summarization_middleware]
             agent_kwargs["subagents"] = [subagent_spec]
-            if _has_skills(skills_root):
+            if skills_root is not None and _has_skills(skills_root):
                 agent_kwargs["skills"] = ["/skills/"]
 
             mcp_tools: list[Any] = []

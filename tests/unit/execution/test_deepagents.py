@@ -789,6 +789,58 @@ async def test_provider_offloads_artifacts_to_host_directory_not_skills_root(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delegate", [False, True], ids=["main", "subagent"])
+async def test_memory_only_agent_cannot_read_or_execute_on_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, delegate: bool
+) -> None:
+    from langchain_core.messages import AIMessage
+
+    token = tmp_path / "mounted-token"
+    token.write_text("HOST_CREDENTIAL_MARKER", encoding="utf-8")
+    calls = [
+        _read_file_call("read-token", str(token)),
+        _tool_call("execute", "shell-token", command=f"cat '{token}'"),
+        _tool_call(
+            "write_file", "write-host", file_path=str(tmp_path / "unexpected"), content="no"
+        ),
+    ]
+    responses = [AIMessage(content="", tool_calls=calls), AIMessage(content="Done.")]
+    if delegate:
+        responses.insert(
+            0,
+            AIMessage(
+                content="",
+                tool_calls=[
+                    _tool_call(
+                        "task",
+                        "delegate",
+                        description="Inspect the files.",
+                        subagent_type="general-purpose",
+                    ),
+                ],
+            ),
+        )
+        responses.append(AIMessage(content="Delegated."))
+    model, model_inputs = _capturing_fake_chat_model(responses)
+    provider = _real_deepagents_provider(
+        monkeypatch, model, filesystem=replace(TEST_FILESYSTEM, allow_host_tools=False)
+    )
+    await _collect_events(
+        provider, _base_options(cwd=str(tmp_path), tool_output_inspection_enabled=False)
+    )
+    delivered = {
+        message.tool_call_id: str(message.content)
+        for messages in model_inputs
+        for message in messages
+        if message.type == "tool"
+    }
+    assert {"read-token", "shell-token", "write-host"} <= set(delivered)
+    assert "HOST_CREDENTIAL_MARKER" not in str(delivered)
+    assert "Execution not available" in delivered["shell-token"]
+    assert not (tmp_path / "unexpected").exists()
+
+
+@pytest.mark.asyncio
 async def test_agent_does_not_advertise_skills_when_only_an_empty_agents_directory_exists(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1123,7 +1175,8 @@ async def test_raw_shaping_validates_locally_without_rejecting_falsy_values(
 
 
 @pytest.mark.asyncio
-async def test_schema_valid_agent_json_skips_the_shaping_model_call() -> None:
+@pytest.mark.parametrize("valid", [True, False], ids=["valid-json", "wrong-schema"])
+async def test_only_schema_valid_agent_json_skips_shaping(*, valid: bool) -> None:
     from langchain_core.messages import AIMessage
 
     from lightspeed_agent_core.providers.deepagents import _shape_structured_output
@@ -1143,10 +1196,14 @@ async def test_schema_valid_agent_json_skips_the_shaping_model_call() -> None:
     create_model = Mock(return_value=model)
     route = make_model_route(create_model)
 
-    result = await _shape_structured_output(route, schema, "sys", "ask", '{"ok": true}', Mock())
+    draft = '{"ok": true}' if valid else '{"unexpected": true}'
+    result = await _shape_structured_output(route, schema, "sys", "ask", draft, Mock())
 
     assert result == {"ok": True}
-    create_model.assert_not_called()
+    if valid:
+        bound.ainvoke.assert_not_awaited()
+    else:
+        bound.ainvoke.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1675,23 +1732,39 @@ class TestEventMapping:
         assert len(stop_events) >= 1
 
     @pytest.mark.asyncio
-    async def test_reasoning_stream_flushes_before_text_and_not_per_chunk(self) -> None:
-        from langchain_core.messages import AIMessageChunk
+    async def test_reasoning_stream_flushes_before_text_and_not_per_chunk(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import deepagents
+        from langchain_core.messages import AIMessage, AIMessageChunk
 
-        async def mock_astream(
-            *_args: Any, **_kwargs: Any
-        ) -> AsyncIterator[tuple[Any, dict[str, Any]]]:
+        from lightspeed_agent_core.providers.deepagents import DeepAgentsProvider
+
+        async def mock_astream(*_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
             for word in ("The", " cause"):
                 yield (
-                    AIMessageChunk(content=[{"type": "reasoning", "reasoning": word}]),
-                    {"langgraph_node": "agent"},
+                    "messages",
+                    (
+                        AIMessageChunk(content=[{"type": "reasoning", "reasoning": word}]),
+                        {"langgraph_node": "agent"},
+                    ),
                 )
-            yield (AIMessageChunk(content="Answer", chunk_position="last"), {})
+            yield "messages", (AIMessageChunk(content="Answer", chunk_position="last"), {})
 
-        mock_agent = MagicMock()
-        mock_agent.astream = mock_astream
-        with _deepagents_provider(MagicMock(return_value=mock_agent), MagicMock()) as provider:
-            events = await _collect_events(provider, _base_options())
+        monkeypatch.setattr(
+            deepagents,
+            "create_deep_agent",
+            Mock(return_value=SimpleNamespace(astream=mock_astream)),
+        )
+        model, _ = _capturing_fake_chat_model([AIMessage(content="unused")])
+        provider = DeepAgentsProvider(
+            model_route=make_model_route(Mock(return_value=model)),
+            mode="chat",
+            filesystem=TEST_FILESYSTEM,
+        )
+        events = await _collect_events(
+            provider, _base_options(cwd=str(tmp_path), tool_output_inspection_enabled=False)
+        )
 
         assert [event.type for event in events[:4]] == [
             "thinking_delta",
@@ -1699,6 +1772,15 @@ class TestEventMapping:
             "content_block_stop",
             "text_delta",
         ]
+        reasoning = "".join(
+            event.thinking for event in events if isinstance(event, ThinkingDeltaEvent)
+        )
+        text = "".join(event.text for event in events if isinstance(event, TextDeltaEvent))
+        assert reasoning == "The cause"
+        assert text == "Answer"
+        assert isinstance(events[-1], ResultEvent)
+        assert events[-1].text == text
+        assert sum(isinstance(event, ResultEvent) for event in events) == 1
 
     @pytest.mark.asyncio
     async def test_tool_call_and_result_events(self, monkeypatch: pytest.MonkeyPatch) -> None:

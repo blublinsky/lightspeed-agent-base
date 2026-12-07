@@ -1,0 +1,294 @@
+# Credentialed: uses the same tenant PaC authorization as sandbox.
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: lightspeed-agent-base-live-provider-tests
+  annotations:
+    pipelinesascode.tekton.dev/on-cel-expression: event == "pull_request" && target_branch
+      == "main"
+    pipelinesascode.tekton.dev/cancel-in-progress: 'true'
+    pipelinesascode.tekton.dev/max-keep-runs: '3'
+spec:
+  pipelineSpec:
+    tasks:
+    - name: vertex-claude
+      taskSpec: &id001
+        volumes:
+        - name: credentials
+          secret:
+            secretName: $(params.credential-secret)
+        - name: trusted-ca
+          configMap:
+            name: trusted-ca
+        - name: ols-konflux-artifacts-bot-creds
+          secret:
+            secretName: ols-konflux-artifacts-bot
+        steps:
+        - name: pytest
+          image: ghcr.io/astral-sh/uv:0.8.22-python3.12-bookworm@sha256:347a10b34f9dd5a8ebb6378bc5f3ba2c003ea7e53d4f51a99a01728197c495e4
+          env:
+          - name: CORE_REVISION
+            value: '{{ revision }}'
+          - name: E2E_VERTEX_REGION
+            value: global
+          - name: SSL_CERT_FILE
+            value: /var/run/trusted-ca/ca-bundle.crt
+          - name: REQUESTS_CA_BUNDLE
+            value: /var/run/trusted-ca/ca-bundle.crt
+          - name: AWS_CA_BUNDLE
+            value: /var/run/trusted-ca/ca-bundle.crt
+          - name: E2E_SCENARIO
+            value: $(params.scenario)
+          - name: CREDENTIAL_SECRET
+            value: $(params.credential-secret)
+          - name: MODEL_VARIABLE
+            value: $(params.model-variable)
+          - name: REPORT_NAME
+            value: $(params.report-name)
+          - name: RUN_NAME
+            value: $(params.run-name)
+          - name: CORE_URL
+            value: '{{ source_url }}'
+          volumeMounts:
+          - name: credentials
+            mountPath: /var/run/credentials
+            readOnly: true
+          - name: trusted-ca
+            mountPath: /var/run/trusted-ca
+            readOnly: true
+          script: |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export HOME=/tmp/home UV_CACHE_DIR=/tmp/uv-cache
+            mkdir -p "$HOME"
+            printf '%s' "agent-base-${RUN_NAME}-${REPORT_NAME}" > "$(step.results.artifact-tag.path)"
+            [[ "$CORE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+            git init -q /tmp/core
+            cd /tmp/core
+            git fetch --quiet --depth=1 -- "$CORE_URL" "$CORE_REVISION"
+            git checkout --quiet --detach "$CORE_REVISION"
+            bash .tekton/integration-tests/scripts/run-live-lane.sh \
+                "/workspace/konflux-artifacts/${REPORT_NAME}.xml"
+          onError: continue
+          results:
+          - name: artifact-tag
+            type: string
+        - name: push-artifacts
+          ref:
+            resolver: git
+            params:
+            - name: url
+              value: https://github.com/konflux-ci/tekton-integration-catalog.git
+            - name: revision
+              value: main
+            - name: pathInRepo
+              value: stepactions/secure-push-oci/0.1/secure-push-oci.yaml
+          params:
+          - name: workdir-path
+            value: /workspace/konflux-artifacts
+          - name: oci-ref
+            value: quay.io/openshift-lightspeed/ols-operator-artifacts:$(steps.pytest.results.artifact-tag)
+          - name: credentials-volume-name
+            value: ols-konflux-artifacts-bot-creds
+          - name: always-pass
+            value: 'false'
+        - name: verify-report-survived-upload
+          image: ghcr.io/astral-sh/uv:0.8.22-python3.12-bookworm@sha256:347a10b34f9dd5a8ebb6378bc5f3ba2c003ea7e53d4f51a99a01728197c495e4
+          onError: continue
+          env:
+          - name: REPORT_NAME
+            value: $(params.report-name)
+          script: |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            if [[ ! -s "/workspace/konflux-artifacts/${REPORT_NAME}.xml" ]]; then
+                echo "JUnit report missing after secure upload; check pytest and artifact scanner logs." >&2
+                exit 1
+            fi
+        - name: fail-if-any-step-failed
+          ref:
+            resolver: git
+            params:
+            - name: url
+              value: https://github.com/konflux-ci/tekton-integration-catalog.git
+            - name: revision
+              value: main
+            - name: pathInRepo
+              value: stepactions/fail-if-any-step-failed/0.1/fail-if-any-step-failed.yaml
+        params:
+        - name: scenario
+          type: string
+        - name: credential-secret
+          type: string
+        - name: model-variable
+          type: string
+        - name: report-name
+          type: string
+        - name: run-name
+          type: string
+        workspaces:
+        - name: artifacts
+          mountPath: /workspace/konflux-artifacts
+      params:
+      - name: scenario
+        value: anthropic-vertex-deepagents
+      - name: credential-secret
+        value: vertex-apitoken
+      - name: model-variable
+        value: ANTHROPIC_MODEL
+      - name: report-name
+        value: vertex-claude
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: bedrock
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: anthropic-bedrock-deepagents
+      - name: credential-secret
+        value: bedrock-apitoken
+      - name: model-variable
+        value: ANTHROPIC_BEDROCK_MODEL
+      - name: report-name
+        value: bedrock
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: bedrock-sts
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: anthropic-bedrock-deepagents
+      - name: credential-secret
+        value: bedrock-role-apitoken
+      - name: model-variable
+        value: ANTHROPIC_BEDROCK_MODEL
+      - name: report-name
+        value: bedrock-sts
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: vertex-gemini
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: gemini-vertex-adk
+      - name: credential-secret
+        value: vertex-apitoken
+      - name: model-variable
+        value: GEMINI_MODEL
+      - name: report-name
+        value: vertex-gemini
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: openai
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: openai-agents
+      - name: credential-secret
+        value: openai
+      - name: model-variable
+        value: OPENAI_MODEL
+      - name: report-name
+        value: openai
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: anthropic
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: anthropic-deepagents
+      - name: credential-secret
+        value: anthropic-apitoken
+      - name: model-variable
+        value: ANTHROPIC_MODEL
+      - name: report-name
+        value: anthropic
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: azure
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: azure-openai-agents
+      - name: credential-secret
+        value: azureopenai-apitoken
+      - name: model-variable
+        value: AZURE_OPENAI_MODEL
+      - name: report-name
+        value: azure
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: azure-entra
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: azure-openai-agents
+      - name: credential-secret
+        value: azureopenai-entra-id
+      - name: model-variable
+        value: AZURE_OPENAI_MODEL
+      - name: report-name
+        value: azure-entra
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: vllm
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: vllm-openai-compatible
+      - name: credential-secret
+        value: vllm-openai-compatible
+      - name: model-variable
+        value: OPENAI_MODEL
+      - name: report-name
+        value: vllm
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    - name: mantle
+      taskSpec: *id001
+      params:
+      - name: scenario
+        value: openai-bedrock-mantle
+      - name: credential-secret
+        value: bedrock-apitoken
+      - name: model-variable
+        value: MANTLE_OPENAI_MODEL
+      - name: report-name
+        value: mantle
+      - name: run-name
+        value: $(context.pipelineRun.name)
+      workspaces:
+      - name: artifacts
+        workspace: artifacts
+    workspaces:
+    - name: artifacts
+  workspaces:
+  - name: artifacts
+    emptyDir: {}

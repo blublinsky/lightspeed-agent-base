@@ -2,7 +2,7 @@ UV ?= uv
 ARTIFACT_DIR ?= tests/test_results
 export ARTIFACT_DIR
 
-.PHONY: help install lock build test test-unit lint format mypy verify
+.PHONY: help install lock build check-sdist publish test test-unit lint format mypy verify
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z_-]+:.*## / {printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -15,6 +15,13 @@ lock: ## Refresh uv.lock from pyproject.toml
 
 build: ## Build the wheel and source distribution
 	$(UV) build
+
+check-sdist: ## Build and smoke-test the sdist in clean environments
+	bash scripts/check-sdist.sh "$(UV)" dist
+
+publish: export RELEASE_VERSION = $(VERSION)
+publish: ## Open a release PR (next patch by default; override with VERSION=x.y.z)
+	python3 scripts/prepare-release.py
 
 test: test-unit ## Run unit tests
 

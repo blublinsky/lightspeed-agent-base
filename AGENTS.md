@@ -14,7 +14,8 @@ make test     # Run unit tests; write coverage and JUnit XML to tests/test_resul
 make verify   # Check formatting, lint, and types
 make format   # Apply formatting and safe lint fixes
 make lock     # Refresh uv.lock after dependency changes
-make build    # Build the wheel and source distribution
+make build       # Build the wheel and source distribution
+make check-sdist # Verify clean installs, then save the tested archive to dist/
 ```
 
 Codecov uploads run only in supported Prow jobs with repository credentials.
@@ -44,6 +45,15 @@ Local tests do not upload. Never put credentials in code, fixtures, or logs.
 - Prefer tests of observable events, terminal results, and resource cleanup
   over assertions about private SDK implementation details. Run `make test`
   and `make verify` before submitting code changes.
+
+## Versioning and releases
+
+Ordinary changes do not bump the version. When ready to release, open a PR that
+updates `project.version` in `pyproject.toml` and refreshes `uv.lock`. Tag the
+merged commit with the matching `v<version>`. Release CI must reject a tag that
+does not match the package version. Consumers adopt releases in separate PRs by
+updating their pinned sdist URL and SHA-256. See [RELEASING.md](RELEASING.md)
+for the Konflux checks and `make publish` release procedure.
 
 ## Git and PR workflow
 

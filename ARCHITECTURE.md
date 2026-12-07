@@ -48,6 +48,14 @@ it does not decide which connections or privileges to grant.
 Execution mode and consumption style are independent: mode governs schema
 behavior, while the executor method controls how the caller receives events.
 
+## Distribution
+
+The core is developed and released independently of its hosts. Releases are
+explicit, versioned source distributions attached to GitHub releases. Consumers
+adopt a release on their own schedule by pinning its HTTPS URL and SHA-256;
+merging a core change does not update either host. See
+[Versioning and releases](AGENTS.md#versioning-and-releases) for the procedure.
+
 ## Provider adapter design
 
 Routing and SDK construction live outside the DeepAgents adapter. The adapter
