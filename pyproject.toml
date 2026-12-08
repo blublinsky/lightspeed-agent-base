@@ -69,7 +69,18 @@ constraint-dependencies = [
 packages = ["src/lightspeed_agent_core"]
 
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "pyproject.toml", "README.md", "LICENSE", "uv.lock"]
+only-include = [
+    "src",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "uv.lock",
+    "tests/__init__.py",
+    "tests/conftest.py",
+    "tests/helpers.py",
+    "tests/fixtures",
+    "tests/unit",
+]
 
 [tool.ruff]
 line-length = 100
