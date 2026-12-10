@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
@@ -1045,3 +1046,17 @@ async def _record(
 
 async def _identity_handler(request: ModelRequest) -> str:
     return "called" if request.messages else "called without tool messages"
+
+
+@pytest.mark.asyncio
+async def test_trusted_tool_name_skips_only_classifier() -> None:
+    inspector = AsyncMock(return_value=SimpleNamespace(passed=True))
+    middleware = ToolResultInspectionMiddleware(inspector, trusted_tool_names=frozenset({"search"}))
+    messages = [
+        ToolMessage(content="documentation", name="search", tool_call_id="trusted"),
+        ToolMessage(content="external output", name="lookup", tool_call_id="other"),
+    ]
+    handler = AsyncMock()
+    await middleware.awrap_model_call(ModelRequest(messages), handler)
+    inspector.assert_awaited_once_with("lookup", "result", "external output", "other")
+    assert all("<tool_data" in message.content for message in handler.call_args.args[0].messages)

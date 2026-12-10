@@ -48,6 +48,14 @@ it does not decide which connections or privileges to grant.
 Execution mode and consumption style are independent: mode governs schema
 behavior, while the executor method controls how the caller receives events.
 
+## RHOKP documentation search
+
+`providers/rhokp_mcp.py` wraps an already-admitted RHOKP search tool. The host supplies the cluster version, optional ROSA product, and maximum result count. Base sends the product and major/minor version filters, preserves the `search` tool name, adds the `docs_url` alias, and returns deduplicated citation records in the `referenced_documents` artifact. Base does not discover or authenticate the RHOKP endpoint for this adapter.
+
+When Base discovers MCP tools through `ProviderQueryOptions.mcp_servers`, the host can set `trusted_mcp_tools=["search"]` to skip tool-result inspection for an approved search tool. This is trusted host configuration, not a client option or an admission grant. Names must resolve to admitted MCP tools and be unique in the run. Redaction and model-facing result wrapping still apply. Leave the list empty for ordinary MCP tools.
+
+The OLS runtime cutover will consume the published adapter, map citation records to `RagChunk`, preserve OLS first-party registration metadata, and remove the service's in-tree copy. OLS retains its HTTP and SSE contract. Sandbox may reuse the adapter without bringing in OLS dependencies.
+
 ## Distribution
 
 The core is developed and released independently of its hosts. Releases are
