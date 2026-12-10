@@ -17,6 +17,7 @@ from lightspeed_agent_core.execution_types import (
     ProviderEvent,
     ProviderQueryOptions,
     ResultEvent,
+    StreamTextEvent,
     TextDeltaEvent,
 )
 from lightspeed_agent_core.executor import AgentExecutor
@@ -49,6 +50,9 @@ def test_constructor_routes_without_mode_and_forwards_policy(
         mode=mode,
         filesystem=TEST_FILESYSTEM,
         tool_output_redaction_enabled=False,
+        approval_type="never",
+        approval_timeout_seconds=600,
+        approval_store=None,
     )
     model_factory.assert_not_called()
 
@@ -80,9 +84,12 @@ async def test_validated_route_reuses_provider_stream(
         mode="batch",
         filesystem=TEST_FILESYSTEM,
         tool_output_redaction_enabled=True,
+        approval_type="never",
+        approval_timeout_seconds=600,
+        approval_store=None,
     )
     resolver.assert_not_called()
-    provider.query.assert_called_once_with(options=query)
+    provider.query.assert_called_once_with(options=query, streaming=True)
 
 
 def test_executor_rejects_invalid_mode() -> None:
@@ -99,8 +106,9 @@ class FakeExecutor(AgentExecutor):
         self.error = error
 
     async def streaming_query(
-        self, *, request: ProviderQueryOptions
+        self, *, request: ProviderQueryOptions, streaming: bool = True
     ) -> AsyncGenerator[ProviderEvent, None]:
+        assert streaming is False
         self.request = request
         for event in self.events:
             yield event
@@ -113,15 +121,27 @@ def query() -> ProviderQueryOptions:
     return ProviderQueryOptions(prompt="query", system_prompt="", max_turns=1, cwd=".")
 
 
-def test_streaming_query_delegates_without_wrapping_stream(
-    monkeypatch: pytest.MonkeyPatch, query: ProviderQueryOptions
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_streaming_query_preserves_public_discriminators(
+    monkeypatch: pytest.MonkeyPatch, query: ProviderQueryOptions, *, streaming: bool
 ) -> None:
-    async def provider_stream() -> AsyncGenerator[ProviderEvent, None]:
-        yield ResultEvent(text="answer")
+    from lightspeed_agent_core.execution_types import TextDeltaEvent, ThinkingDeltaEvent
 
-    stream = provider_stream()
+    result = ResultEvent(text="answer")
+    closed = False
+
+    async def provider_stream() -> AsyncGenerator[ProviderEvent, None]:
+        nonlocal closed
+        try:
+            yield TextDeltaEvent(text="answer")
+            yield ThinkingDeltaEvent(thinking="reasoning")
+            yield result
+        finally:
+            closed = True
+
     provider = Mock()
-    provider.query.return_value = stream
+    provider.query.side_effect = lambda **_: provider_stream()
     monkeypatch.setattr(
         "lightspeed_agent_core.executor.DeepAgentsProvider", Mock(return_value=provider)
     )
@@ -131,9 +151,16 @@ def test_streaming_query_delegates_without_wrapping_stream(
         filesystem=TEST_FILESYSTEM,
     )
 
-    assert executor.streaming_query(request=query) is stream
-    provider.query.assert_called_once_with(options=query)
-    assert provider.query.call_args.kwargs["options"] is query
+    async with aclosing(executor.streaming_query(request=query, streaming=streaming)) as stream:
+        text, thinking, terminal = await anext(stream), await anext(stream), await anext(stream)
+        assert text.type == "text"
+        assert text.text == "answer"
+        assert thinking.type == "reasoning"
+        assert thinking.thinking == "reasoning"
+        assert terminal is result
+        assert not closed
+    assert closed
+    provider.query.assert_called_once_with(options=query, streaming=streaming)
 
 
 @pytest.mark.asyncio
@@ -203,7 +230,7 @@ async def test_chat_streams_before_completion_and_closes_model_client(
 
     async with asyncio.timeout(5), aclosing(executor.streaming_query(request=request)) as stream:
         async for event in stream:
-            if isinstance(event, TextDeltaEvent):
+            if isinstance(event, StreamTextEvent):
                 assert event.text == "Hello"
                 client.aclose.assert_not_awaited()
                 break
@@ -214,7 +241,7 @@ async def test_chat_streams_before_completion_and_closes_model_client(
         if not disconnect:
             release_model.set()
             remaining = [event async for event in stream]
-            assert [event.text for event in remaining if isinstance(event, TextDeltaEvent)] == [
+            assert [event.text for event in remaining if isinstance(event, StreamTextEvent)] == [
                 " world"
             ]
             assert isinstance(remaining[-1], ResultEvent)

@@ -142,6 +142,7 @@ def redact_tool_result(
                     message,
                     ToolResultEvent(
                         output=output,
+                        content_blocks=content if isinstance(content, list) else None,
                         call_id=item.tool_call_id or "",
                         error_type="tool_error" if item.status == "error" else None,
                         redacted=redacted_count > 0,

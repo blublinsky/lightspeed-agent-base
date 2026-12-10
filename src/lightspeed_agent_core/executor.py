@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 from contextlib import aclosing
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from lightspeed_agent_core.execution_types import ExecutionMode as ExecutionMode
-from lightspeed_agent_core.execution_types import ResultEvent
+from lightspeed_agent_core.execution_types import (
+    ResultEvent,
+    StreamReasoningEvent,
+    StreamTextEvent,
+    TextDeltaEvent,
+    ThinkingDeltaEvent,
+)
+from lightspeed_agent_core.interaction.pending_response import ResponseSetResult
+from lightspeed_agent_core.interaction.tool_approval import ApprovalType
 from lightspeed_agent_core.providers.deepagents import DeepAgentsProvider
 from lightspeed_agent_core.providers.model_router import resolve_model_route
 
@@ -17,6 +27,7 @@ if TYPE_CHECKING:
         ProviderEvent,
         ProviderQueryOptions,
     )
+    from lightspeed_agent_core.interaction.pending_response import PendingResponseStore
     from lightspeed_agent_core.providers.deepagents import DeepAgentsFilesystemPolicy
     from lightspeed_agent_core.providers.model_config import ResolvedModelFamily
     from lightspeed_agent_core.providers.model_router import ResolvedModelRoute
@@ -24,6 +35,28 @@ if TYPE_CHECKING:
 
 class MissingResultError(RuntimeError):
     """The provider stream ended without a terminal result."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChatExecutionConfig:
+    """Host-supplied chat settings fixed for the executor's lifetime."""
+
+    approval_type: ApprovalType = ApprovalType.NEVER
+    approval_timeout_seconds: float = 600
+
+
+class ToolApprovalResponse(StrEnum):
+    """User decision for a pending tool approval."""
+
+    APPROVE = "approve"
+    REJECT = "reject"
+
+
+class ContinuationResponse(StrEnum):
+    """User decision for a paused chat execution."""
+
+    CONTINUE = "continue"
+    STOP = "stop"
 
 
 class AgentExecutor:
@@ -37,6 +70,9 @@ class AgentExecutor:
         model_family: ResolvedModelFamily | None = None,
         model_route: ResolvedModelRoute | None = None,
         tool_output_redaction_enabled: bool = True,
+        chat_config: ChatExecutionConfig | None = None,
+        approval_store: PendingResponseStore[bool] | None = None,
+        continuation_store: PendingResponseStore[ContinuationResponse] | None = None,
     ) -> None:
         """Configure execution from a model family or a host-validated route."""
         if model_route is None:
@@ -46,19 +82,54 @@ class AgentExecutor:
         elif model_family is not None:
             raise ValueError("Provide either model_family or model_route, not both")
 
+        # Capture setup policy separately from the per-call chat mode.
+        # The host shares this store across the chat run and the reply endpoint.
+        self._approval_store = approval_store
+        self._continuation_store = continuation_store
         self._provider = DeepAgentsProvider(
             model_route=model_route,
             mode=mode,
             filesystem=filesystem,
             tool_output_redaction_enabled=tool_output_redaction_enabled,
+            approval_type=chat_config.approval_type if chat_config else ApprovalType.NEVER,
+            approval_timeout_seconds=chat_config.approval_timeout_seconds if chat_config else 600,
+            approval_store=approval_store,
         )
         self.captures_native_tool_spans = self._provider.captures_native_tool_spans
 
-    def streaming_query(
-        self, *, request: ProviderQueryOptions
+    def submit_interaction_response(
+        self,
+        *,
+        request_id: str,
+        owner_id: str,
+        response: ToolApprovalResponse | ContinuationResponse,
+    ) -> ResponseSetResult:
+        """Submit a decision using the host-authenticated owner ID."""
+        # Separate stores prevent a response from resolving the other workflow.
+        if isinstance(response, ToolApprovalResponse) and self._approval_store is not None:
+            return self._approval_store.resolve(
+                request_id=request_id,
+                owner_id=owner_id,
+                response=response is ToolApprovalResponse.APPROVE,
+            )
+        if isinstance(response, ContinuationResponse) and self._continuation_store is not None:
+            return self._continuation_store.resolve(
+                request_id=request_id, owner_id=owner_id, response=response
+            )
+        return ResponseSetResult.NOT_FOUND
+
+    async def streaming_query(
+        self, *, request: ProviderQueryOptions, streaming: bool = True
     ) -> AsyncGenerator[ProviderEvent, None]:
-        """Return the provider stream; callers own closing it if they stop early."""
-        return self._provider.query(options=request)
+        """Stream events with the public event discriminators."""
+        async with aclosing(self._provider.query(options=request, streaming=streaming)) as stream:
+            async for event in stream:
+                if isinstance(event, ThinkingDeltaEvent):
+                    yield StreamReasoningEvent(thinking=event.thinking)
+                elif isinstance(event, TextDeltaEvent):
+                    yield StreamTextEvent(text=event.text)
+                else:
+                    yield event
 
     async def batch_query(
         self,
@@ -68,7 +139,7 @@ class AgentExecutor:
     ) -> ResultEvent:
         """Collect the terminal result and optionally report each event in order."""
         result = None
-        async with aclosing(self.streaming_query(request=request)) as stream:
+        async with aclosing(self.streaming_query(request=request, streaming=False)) as stream:
             async for event in stream:
                 if on_event is not None:
                     on_event(event)

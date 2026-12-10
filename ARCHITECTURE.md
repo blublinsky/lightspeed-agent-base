@@ -48,27 +48,23 @@ it does not decide which connections or privileges to grant.
 Execution mode and consumption style are independent: mode governs schema
 behavior, while the executor method controls how the caller receives events.
 
-## RHOKP documentation search
 
-`providers/rhokp_mcp.py` wraps an already-admitted RHOKP search tool. The host supplies the cluster version, optional ROSA product, and maximum result count. Base sends the product and major/minor version filters, preserves the `search` tool name, adds the `docs_url` alias, and returns deduplicated citation records in the `referenced_documents` artifact. Base does not discover or authenticate the RHOKP endpoint for this adapter.
+## Chat approval host integration
 
-When Base discovers MCP tools through `ProviderQueryOptions.mcp_servers`, the host can set `trusted_mcp_tools=["search"]` to skip tool-result inspection for an approved search tool. This is trusted host configuration, not a client option or an admission grant. Names must resolve to admitted MCP tools and be unique in the run. Redaction and model-facing result wrapping still apply. Leave the list empty for ordinary MCP tools.
+Configure `AgentExecutor` with `ChatExecutionConfig` and a host-owned `PendingResponseStore[bool]` shared with the reply handler. Pass the authenticated caller's ID as `ProviderQueryOptions.owner_id`. The stream defaults to interactive chat; pass `streaming=False` for non-interactive chat so only explicitly read-only tools can run. Batch bypasses the chat policy.
 
-The OLS runtime cutover will consume the published adapter, map citation records to `RagChunk`, preserve OLS first-party registration metadata, and remove the service's in-tree copy. OLS retains its HTTP and SSE contract. Sandbox may reuse the adapter without bringing in OLS dependencies.
+When Base yields `ApprovalRequestedEvent`, the host delivers the prompt without waiting for the stream to finish. Submit the decision separately with `submit_interaction_response(request_id=event.approval_id, owner_id=authenticated_owner_id, response=...)`, using `ToolApprovalResponse.APPROVE` or `REJECT`. `APPLIED` acknowledges submission, not approval. Close the stream if the caller disconnects. The in-memory store is local to one process and event loop; cross-replica replies require routing to the owning process or another store implementation.
 
-## Distribution
+Base omits internal `ContentBlockStopEvent` markers from chat streams. `ResultEvent` is the terminal event for a successfully completed chat stream. The OLS adapter consumes its result metadata and converts that terminal event to OLS's existing stream `end` event; it does not forward a separate `result` event. A failed or cancelled stream does not imply successful completion.
 
-The core is developed and released independently of its hosts. Releases are
-explicit, versioned source distributions attached to GitHub releases. Consumers
-adopt a release on their own schedule by pinning its HTTPS URL and SHA-256;
-merging a core change does not update either host. See
-[Versioning and releases](AGENTS.md#versioning-and-releases) for the procedure.
+OLS retains the existing HTTP/SSE contract. Its adapter and shared inspection quota gate are chat cutover work, not prerequisites for using Base in batch. See the [execution spec](.ai/spec/what/unified-execution-core.md#chat-tool-approval-ols-5059) for approval and inspection invariants.
 
-## Provider adapter design
+## Token budgeting and usage reporting
 
-Routing and SDK construction live outside the DeepAgents adapter. The adapter
-uses the resolved route and translates SDK output into the shared event model.
-Provider SDKs are loaded lazily so callers can install only the extras they need.
-Native OpenAI and Bedrock Mantle use the OpenAI Responses API; compatible
-endpoints such as vLLM use Chat Completions. A LiteLLM proxy is an endpoint for
-existing OpenAI-compatible or Anthropic routes, not a separate provider mode.
+| Concern | Existing OLS execution | Shared Base execution |
+| --- | --- | --- |
+| Context budgeting | The service tracks categories such as prompt, RAG, history, skills, tool definitions, and tool results and uses those budgets during prompt preparation and tool rounds. | The host still prepares request inputs; DeepAgents manages in-run context, eviction, and summarization. Base does not recreate OLS's per-category budgeting. |
+| Usage reporting | OLS passes a `GenericTokenCounter` through execution, receives its counter in `END`, and uses it for client usage reporting and quota debit. | Base collects provider-reported usage through `InvocationUsage` and returns input, output, and reasoning usage in `ResultEvent`. It also reports a main-agent peak-input count and a tool-input estimate when available. Skill reads are included in the tool estimate, not metered separately. No reported usage is not the same as zero usage. |
+| Quota and auxiliary calls | The service owns the limiter and quota response. | Base's terminal totals are not a pre-dispatch quota gate. Do not assume they cover every auxiliary call: inspection uses a separate client path and does not currently report through `InvocationUsage`. Per-call usage and the host-supplied gate are tracked in [OLS-5061](https://redhat.atlassian.net/browse/OLS-5061). |
+
+During service cutover, adapt Base usage to the existing OLS response and accounting contract. Do not reconstruct OLS's internal budget categories from the Base estimates or count the tool estimate as additional provider-reported input usage.

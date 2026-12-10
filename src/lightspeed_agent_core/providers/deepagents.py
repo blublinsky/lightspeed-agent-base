@@ -15,10 +15,11 @@ import time
 import uuid
 from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from opentelemetry import context as otel_context
 from opentelemetry.context import Context
@@ -27,6 +28,7 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from lightspeed_agent_core.execution_types import (
     MAX_TOOL_RETURN_CHARS,
     AgentProvider,
+    ApprovalRequestedEvent,
     ContentBlockStopEvent,
     ExecutionMode,
     MCPInitializationError,
@@ -34,11 +36,18 @@ from lightspeed_agent_core.execution_types import (
     ProviderEvent,
     ProviderQueryOptions,
     ResultEvent,
+    SkillLoadStartedEvent,
+    StreamChunkType,
     TextDeltaEvent,
     ThinkingDeltaEvent,
     ToolCallEvent,
     ToolResultEvent,
     stringify,
+)
+from lightspeed_agent_core.interaction.tool_approval import (
+    ApprovalType,
+    ToolApprovalDecision,
+    check_tool_approval,
 )
 from lightspeed_agent_core.providers.token_usage import (
     InvocationUsage,
@@ -63,6 +72,7 @@ from lightspeed_agent_core.telemetry.tracing import (
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
 
+    from lightspeed_agent_core.interaction.pending_response import PendingResponseStore
     from lightspeed_agent_core.providers.model_router import ResolvedModelRoute
 
 # Harness SDK imports (deepagents, langchain-*, MCP) stay inside functions.
@@ -79,6 +89,15 @@ class DeepAgentsFilesystemPolicy:
     artifacts_dir: Path
     inherit_shell_env: bool
     allow_host_tools: bool = True
+
+
+def _skill_instruction_paths(root: str) -> dict[str, str]:
+    """Map configured virtual instruction paths to skill names."""
+    return {
+        f"/skills/{child.name}/SKILL.md": child.name
+        for child in Path(root).iterdir()
+        if child.is_dir() and (child / "SKILL.md").is_file()
+    }
 
 
 def _has_skills(cwd: str) -> bool:
@@ -930,11 +949,17 @@ class DeepAgentsProvider(AgentProvider):
         mode: ExecutionMode,
         filesystem: DeepAgentsFilesystemPolicy,
         tool_output_redaction_enabled: bool = True,
+        approval_type: ApprovalType = ApprovalType.NEVER,
+        approval_timeout_seconds: float = 600,
+        approval_store: PendingResponseStore[bool] | None = None,
     ) -> None:
         if mode not in ("chat", "batch"):
             raise ValueError(f"Unsupported execution mode: {mode!r}")
         self._model_route = model_route
         self._mode = mode
+        self._approval_type = approval_type
+        self._approval_timeout_seconds = approval_timeout_seconds
+        self._approval_store = approval_store
         self._filesystem = filesystem
         self._redaction_rules: CompiledRuleSet | None
         if tool_output_redaction_enabled:
@@ -948,7 +973,13 @@ class DeepAgentsProvider(AgentProvider):
     def name(self) -> str:
         return "deepagents"
 
-    async def query(self, options: ProviderQueryOptions) -> AsyncGenerator[ProviderEvent, None]:
+    async def query(
+        self,
+        options: ProviderQueryOptions,
+        *,
+        streaming: bool = True,
+    ) -> AsyncGenerator[ProviderEvent, None]:
+        # Per-run input for the chat approval middleware; batch does not use it.
         if self._mode == "chat" and options.output_schema is not None:
             raise ValueError("Chat mode does not accept an output schema")
         parent_context = otel_context.get_current()
@@ -971,7 +1002,11 @@ class DeepAgentsProvider(AgentProvider):
         recovered = False
 
         def remember_target(event: ProviderEvent) -> None:
-            if event.type != "tool_call" or not event.call_id or self._redaction_rules is None:
+            if (
+                not isinstance(event, ToolCallEvent)
+                or not event.call_id
+                or self._redaction_rules is None
+            ):
                 return
             arguments = json.loads(event.input)
             # Do not retain arbitrary argument values (e.g. credentials or shell commands).
@@ -1204,10 +1239,115 @@ class DeepAgentsProvider(AgentProvider):
                 chat_model, backend
             )
             agent_kwargs["middleware"] = [inspection_middleware, summarization_middleware]
-            subagent_spec["middleware"] = [inspection_middleware, summarization_middleware]
+            subagent_middleware = [inspection_middleware, summarization_middleware]
+            subagent_spec["middleware"] = subagent_middleware
+            if self._mode == "chat":
+                from langchain.agents.middleware import wrap_tool_call
+                from langgraph.config import get_stream_writer
+
+                @wrap_tool_call
+                async def approve_tool(request: Any, handler: Any) -> Any:
+                    call = request.tool_call
+                    tool = request.tool
+                    metadata = getattr(tool, "metadata", None) or {}
+                    annotation = metadata.get("annotations", metadata)
+                    decision = check_tool_approval(
+                        streaming=streaming,
+                        approval_type=self._approval_type,
+                        tool_annotation=metadata,
+                    )
+                    if decision is ToolApprovalDecision.ALLOW:
+                        return await handler(request)
+
+                    store = self._approval_store
+                    if (
+                        decision is ToolApprovalDecision.REQUIRE_APPROVAL
+                        and store is not None
+                        and options.owner_id
+                    ):
+                        approval_id = str(uuid4())
+                        store.register(request_id=approval_id, owner_id=options.owner_id)
+                        try:
+                            logger.info("Tool approval requested for approval_id=%s", approval_id)
+                            get_stream_writer()(
+                                ApprovalRequestedEvent(
+                                    approval_id=approval_id,
+                                    call_id=call["id"],
+                                    tool_name=call["name"],
+                                    tool_description=getattr(tool, "description", ""),
+                                    tool_args=call["args"],
+                                    tool_annotation=annotation
+                                    if isinstance(annotation, dict)
+                                    else {},
+                                )
+                            )
+                            approved = await store.wait(
+                                request_id=approval_id,
+                                timeout_seconds=self._approval_timeout_seconds,
+                            )
+                        except TimeoutError:
+                            logger.warning(
+                                "Approval decision timed out for approval_id=%s after %s seconds",
+                                approval_id,
+                                self._approval_timeout_seconds,
+                            )
+                            approved = False
+                        except KeyError:
+                            logger.error(
+                                "Pending approval not found for approval_id=%s", approval_id
+                            )
+                            raise
+                        except Exception:
+                            logger.error("Unexpected error handling approval_id=%s", approval_id)
+                            raise
+                        else:
+                            logger.info(
+                                "Tool approval decision for approval_id=%s: %s",
+                                approval_id,
+                                "approved" if approved is True else "rejected",
+                            )
+                        finally:
+                            store.discard(request_id=approval_id)
+                        if approved is True:
+                            return await handler(request)
+                    elif decision is ToolApprovalDecision.REQUIRE_APPROVAL:
+                        logger.warning(
+                            "Tool approval unavailable: missing pending approval store or owner"
+                        )
+                    from langchain_core.messages import ToolMessage
+
+                    return ToolMessage(
+                        content="Tool execution was not approved.",
+                        tool_call_id=call["id"],
+                        name=call["name"],
+                        status="error",
+                    )
+
+                agent_kwargs["middleware"].append(approve_tool)
+                subagent_middleware.append(approve_tool)
             agent_kwargs["subagents"] = [subagent_spec]
             if skills_root is not None and _has_skills(skills_root):
                 agent_kwargs["skills"] = ["/skills/"]
+                if self._mode == "chat":
+                    from langchain.agents.middleware import wrap_tool_call
+                    from langgraph.config import get_stream_writer
+
+                    skill_paths = _skill_instruction_paths(skills_root)
+
+                    @wrap_tool_call
+                    async def report_skill_load(request: Any, handler: Any) -> Any:
+                        call = request.tool_call
+                        path = call["args"].get("file_path")
+                        if call["name"] == "read_file" and isinstance(path, str):
+                            skill = skill_paths.get(path)
+                            if skill is not None:
+                                get_stream_writer()(
+                                    SkillLoadStartedEvent(name=skill, call_id=call.get("id") or "")
+                                )
+                        return await handler(request)
+
+                    agent_kwargs["middleware"].append(report_skill_load)
+                    subagent_middleware.append(report_skill_load)
 
             mcp_tools: list[Any] = []
             if options.mcp_servers:
@@ -1287,108 +1427,126 @@ class DeepAgentsProvider(AgentProvider):
                 pending_tool_call_chunk = None
                 return events
 
-            async for stream_kind, data in cast(Any, agent).astream(
+            graph_stream = cast(Any, agent).astream(
                 input_state,
                 config=stream_config,
                 stream_mode=["messages", "custom"],
-            ):
-                if stream_kind == "custom":
-                    if not isinstance(data, dict) or "lightspeed.accepted_tool_results" not in data:
-                        continue
-                    # One-shot boundary acknowledgement, never a reusable trust grant.
-                    accepted = data["lightspeed.accepted_tool_results"]
-                    released: list[tuple[str, ToolResultEvent]] = []
-                    remaining = []
-                    for pending in pending_tool_results:
-                        if tool_result_signature(*pending[:4]) in accepted:
-                            released.append((pending[0], pending[4]))
-                        else:
-                            remaining.append(pending)
-                    pending_tool_results = remaining
-                    for tool_name, pending_event in released:
-                        retain_evidence(tool_name, pending_event)
-                        yield pending_event
-                    continue
-
-                msg, _stream_metadata = data
-                if msg.type in ("ai", "AIMessageChunk"):
-                    if pending_tool_results:
-                        raise ToolResultSafetyInspectionFailed()
-
-                    include_tool_calls = msg.type != "AIMessageChunk"
-                    if msg.type == "AIMessageChunk":
-                        is_last_chunk = getattr(msg, "chunk_position", None) == "last"
-                        tool_call_chunks = getattr(msg, "tool_call_chunks", []) or []
-                        if tool_call_chunks or (
-                            pending_tool_call_chunk is not None and is_last_chunk
+            )
+            async with aclosing(graph_stream):
+                async for stream_kind, data in graph_stream:
+                    if stream_kind == "custom":
+                        if isinstance(data, (SkillLoadStartedEvent, ApprovalRequestedEvent)):
+                            yield data
+                            continue
+                        if (
+                            not isinstance(data, dict)
+                            or "lightspeed.accepted_tool_results" not in data
                         ):
-                            current_tool_call_chunk = type(msg)(
-                                content="",
-                                tool_call_chunks=tool_call_chunks,
-                                chunk_position="last" if is_last_chunk else None,
-                            )
-                            pending_tool_call_chunk = (
-                                current_tool_call_chunk
-                                if pending_tool_call_chunk is None
-                                else pending_tool_call_chunk + current_tool_call_chunk
-                            )
-                        if is_last_chunk:
-                            for event in flush_pending_tool_calls():
-                                yield event
-                    elif pending_tool_call_chunk is not None:
-                        if getattr(msg, "tool_calls", None):
-                            pending_tool_call_chunk = None
-                        else:
-                            for event in flush_pending_tool_calls():
-                                yield event
-
-                    events, text_delta = _process_ai_message(
-                        msg,
-                        include_tool_calls=include_tool_calls,
-                    )
-                    for provider_event in events:
-                        remember_target(provider_event)
-                        if thinking_active and provider_event.type == "text_delta":
-                            yield ContentBlockStopEvent()
-                            thinking_active = False
-                        yield provider_event
-                        if provider_event.type == "thinking_delta":
-                            thinking_active = True
-                        elif provider_event.type in ("content_block_stop", "tool_call"):
-                            thinking_active = False
-                    if (
-                        msg.type == "AIMessageChunk"
-                        and getattr(msg, "chunk_position", None) == "last"
-                        and thinking_active
-                    ):
-                        yield ContentBlockStopEvent()
-                        thinking_active = False
-                    result_text += text_delta
-
-                elif msg.type in ("tool", "ToolMessageChunk"):
-                    for event in flush_pending_tool_calls():
-                        yield event
-                    tool_name = getattr(msg, "name", "") or ""
-                    result_type = (
-                        "error" if getattr(msg, "status", "success") == "error" else "result"
-                    )
-                    call_id = getattr(msg, "tool_call_id", "") or ""
-                    signature = tool_result_signature(tool_name, result_type, call_id, msg.content)
-                    retained = tool_results_by_signature.get(signature)
-                    if not retained:
-                        # Synthetic ToolMessages are not tool-call results and are outside
-                        # the redaction/audit contract.
+                            continue
+                        # One-shot boundary acknowledgement, never a reusable trust grant.
+                        accepted = data["lightspeed.accepted_tool_results"]
+                        released: list[tuple[str, ToolResultEvent]] = []
+                        remaining = []
+                        for pending in pending_tool_results:
+                            if tool_result_signature(*pending[:4]) in accepted:
+                                released.append((pending[0], pending[4]))
+                            else:
+                                remaining.append(pending)
+                        pending_tool_results = remaining
+                        for tool_name, pending_event in released:
+                            retain_evidence(tool_name, pending_event)
+                            yield pending_event
                         continue
-                    tool_result_event = retained.popleft()
-                    if not retained:
-                        tool_results_by_signature.pop(signature, None)
-                    if not options.tool_output_inspection_enabled:
-                        retain_evidence(tool_name, tool_result_event)
-                        yield tool_result_event
-                    else:
-                        pending_tool_results.append(
-                            (tool_name, result_type, call_id, msg.content, tool_result_event)
+
+                    msg, _stream_metadata = data
+                    if msg.type in ("ai", "AIMessageChunk"):
+                        if pending_tool_results:
+                            raise ToolResultSafetyInspectionFailed()
+
+                        include_tool_calls = msg.type != "AIMessageChunk"
+                        if msg.type == "AIMessageChunk":
+                            is_last_chunk = getattr(msg, "chunk_position", None) == "last"
+                            tool_call_chunks = getattr(msg, "tool_call_chunks", []) or []
+                            if tool_call_chunks or (
+                                pending_tool_call_chunk is not None and is_last_chunk
+                            ):
+                                current_tool_call_chunk = type(msg)(
+                                    content="",
+                                    tool_call_chunks=tool_call_chunks,
+                                    chunk_position="last" if is_last_chunk else None,
+                                )
+                                pending_tool_call_chunk = (
+                                    current_tool_call_chunk
+                                    if pending_tool_call_chunk is None
+                                    else pending_tool_call_chunk + current_tool_call_chunk
+                                )
+                            if is_last_chunk:
+                                for event in flush_pending_tool_calls():
+                                    yield event
+                        elif pending_tool_call_chunk is not None:
+                            if getattr(msg, "tool_calls", None):
+                                pending_tool_call_chunk = None
+                            else:
+                                for event in flush_pending_tool_calls():
+                                    yield event
+
+                        events, text_delta = _process_ai_message(
+                            msg,
+                            include_tool_calls=include_tool_calls,
                         )
+                        for provider_event in events:
+                            remember_target(provider_event)
+                            if thinking_active and provider_event.type == "text_delta":
+                                if self._mode == "batch":
+                                    yield ContentBlockStopEvent()
+                                thinking_active = False
+                            if self._mode == "batch" or not isinstance(
+                                provider_event, ContentBlockStopEvent
+                            ):
+                                yield provider_event
+                            if provider_event.type == "thinking_delta":
+                                thinking_active = True
+                            elif provider_event.type in (
+                                "content_block_stop",
+                                StreamChunkType.TOOL_CALL,
+                            ):
+                                thinking_active = False
+                        if (
+                            msg.type == "AIMessageChunk"
+                            and getattr(msg, "chunk_position", None) == "last"
+                            and thinking_active
+                        ):
+                            if self._mode == "batch":
+                                yield ContentBlockStopEvent()
+                            thinking_active = False
+                        result_text += text_delta
+
+                    elif msg.type in ("tool", "ToolMessageChunk"):
+                        for event in flush_pending_tool_calls():
+                            yield event
+                        tool_name = getattr(msg, "name", "") or ""
+                        result_type = (
+                            "error" if getattr(msg, "status", "success") == "error" else "result"
+                        )
+                        call_id = getattr(msg, "tool_call_id", "") or ""
+                        signature = tool_result_signature(
+                            tool_name, result_type, call_id, msg.content
+                        )
+                        retained = tool_results_by_signature.get(signature)
+                        if not retained:
+                            # Synthetic ToolMessages are not tool-call results and are outside
+                            # the redaction/audit contract.
+                            continue
+                        tool_result_event = retained.popleft()
+                        if not retained:
+                            tool_results_by_signature.pop(signature, None)
+                        if not options.tool_output_inspection_enabled:
+                            retain_evidence(tool_name, tool_result_event)
+                            yield tool_result_event
+                        else:
+                            pending_tool_results.append(
+                                (tool_name, result_type, call_id, msg.content, tool_result_event)
+                            )
             if pending_tool_results:
                 raise ToolResultSafetyInspectionFailed()
             for event in flush_pending_tool_calls():
