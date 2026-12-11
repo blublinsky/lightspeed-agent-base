@@ -11,7 +11,15 @@ from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace import SpanKind, StatusCode
 
-from lightspeed_agent_core.execution_types import ProviderEvent
+from lightspeed_agent_core.execution_types import (
+    ContentBlockStopEvent,
+    ProviderEvent,
+    ResultEvent,
+    TextDeltaEvent,
+    ThinkingDeltaEvent,
+    ToolCallEvent,
+    ToolResultEvent,
+)
 from lightspeed_agent_core.telemetry.metrics import tool_duration
 from lightspeed_agent_core.telemetry.tracing import (
     get_tracer,
@@ -74,14 +82,14 @@ class AuditLogger:
 
     def process_event(self, event: ProviderEvent) -> None:
         """Consume one normalized provider event; buffer text or open/close tool spans."""
-        match event.type:
-            case "text_delta":
+        match event:
+            case TextDeltaEvent():
                 self._text_buffer.append(event.text)
-            case "thinking_delta":
+            case ThinkingDeltaEvent():
                 self._thinking_buffer.append(event.thinking)
-            case "content_block_stop":
+            case ContentBlockStopEvent():
                 self._flush_buffers()
-            case "tool_call":
+            case ToolCallEvent():
                 self._flush_buffers()
                 if not self._capture_tool_spans:
                     return
@@ -109,7 +117,7 @@ class AuditLogger:
                     event.trace_input if event.trace_input is not None else event.input,
                 )
                 self._tool_spans[call_key] = (span, time.monotonic())
-            case "tool_result":
+            case ToolResultEvent():
                 if not self._capture_tool_spans:
                     return
                 call_id = event.call_id
@@ -136,7 +144,7 @@ class AuditLogger:
                     else:
                         tool_span.set_status(StatusCode.OK)
                     tool_span.end()
-            case "result":
+            case ResultEvent():
                 self._flush_buffers()
 
     def complete(

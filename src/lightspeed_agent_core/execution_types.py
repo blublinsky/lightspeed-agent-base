@@ -6,10 +6,27 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from lightspeed_agent_core.providers.token_usage import InvocationUsage
+
+
+class StreamChunkType(StrEnum):
+    """Supported streamed chunk types for query responses."""
+
+    TEXT = "text"
+    TOOL_CALL = "tool_call"
+    APPROVAL_REQUIRED = "approval_required"
+    TOOL_RESULT = "tool_result"
+    SKILL_SELECTED = "skill_selected"
+    SKILL_LOAD_STARTED = "skill_load_started"
+    HISTORY_COMPRESSION_START = "history_compression_start"
+    HISTORY_COMPRESSION_END = "history_compression_end"
+    END = "end"
+    REASONING = "reasoning"
+
 
 ExecutionMode = Literal["batch", "chat"]
 
@@ -45,6 +62,18 @@ class AdmittedMCPProviderServer:
 
 
 @dataclass(frozen=True)
+class StreamTextEvent:
+    type: Literal[StreamChunkType.TEXT] = field(default=StreamChunkType.TEXT, init=False)
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class StreamReasoningEvent:
+    type: Literal[StreamChunkType.REASONING] = field(default=StreamChunkType.REASONING, init=False)
+    thinking: str = ""
+
+
+@dataclass(frozen=True)
 class TextDeltaEvent:
     type: Literal["text_delta"] = field(default="text_delta", init=False)
     text: str = ""
@@ -63,7 +92,7 @@ class ContentBlockStopEvent:
 
 @dataclass(frozen=True)
 class ToolCallEvent:
-    type: Literal["tool_call"] = field(default="tool_call", init=False)
+    type: Literal[StreamChunkType.TOOL_CALL] = field(default=StreamChunkType.TOOL_CALL, init=False)
     name: str = ""
     input: str = ""
     call_id: str = ""
@@ -72,13 +101,18 @@ class ToolCallEvent:
 
 @dataclass(frozen=True)
 class ToolResultEvent:
-    type: Literal["tool_result"] = field(default="tool_result", init=False)
+    type: Literal[StreamChunkType.TOOL_RESULT] = field(
+        default=StreamChunkType.TOOL_RESULT, init=False
+    )
     output: str = ""
     call_id: str = ""
     error_type: str | None = None
     redacted: bool = False
     redacted_count: int = 0
     redaction_counts: dict[str, int] = field(default_factory=dict)
+    # Preserve sanitized content blocks for chat hosts that render structured
+    # tool output. Keep output as the existing flattened representation.
+    content_blocks: list[str | dict[Any, Any]] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -99,12 +133,77 @@ class ResultEvent:
     compacted_history: tuple[tuple[str, str], ...] | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class ApprovalRequestedEvent:
+    """Ask the host to obtain a decision before a chat tool executes."""
+
+    type: Literal[StreamChunkType.APPROVAL_REQUIRED] = field(
+        default=StreamChunkType.APPROVAL_REQUIRED, init=False
+    )
+    approval_id: str
+    call_id: str
+    tool_name: str
+    tool_description: str
+    tool_args: dict[str, object]
+    tool_annotation: dict[str, object]
+
+
+@dataclass(frozen=True, kw_only=True)
+class SkillLoadStartedEvent:
+    """The agent started reading a registered skill's instructions."""
+
+    type: Literal[StreamChunkType.SKILL_LOAD_STARTED] = field(
+        default=StreamChunkType.SKILL_LOAD_STARTED, init=False
+    )
+    name: str
+    call_id: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class SkillSelectedEvent:
+    """Report a skill selected for chat, including whether it was skipped."""
+
+    type: Literal[StreamChunkType.SKILL_SELECTED] = field(
+        default=StreamChunkType.SKILL_SELECTED, init=False
+    )
+    name: str
+    confidence: float
+    skipped: bool = False
+    reason: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryCompressionStartEvent:
+    """Report the start of chat history compression."""
+
+    type: Literal[StreamChunkType.HISTORY_COMPRESSION_START] = field(
+        default=StreamChunkType.HISTORY_COMPRESSION_START, init=False
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryCompressionEndEvent:
+    """Report completed chat history compression."""
+
+    type: Literal[StreamChunkType.HISTORY_COMPRESSION_END] = field(
+        default=StreamChunkType.HISTORY_COMPRESSION_END, init=False
+    )
+    duration_ms: float
+
+
 ProviderEvent = (
     TextDeltaEvent
     | ThinkingDeltaEvent
+    | StreamTextEvent
+    | StreamReasoningEvent
     | ContentBlockStopEvent
     | ToolCallEvent
     | ToolResultEvent
+    | ApprovalRequestedEvent
+    | SkillLoadStartedEvent
+    | SkillSelectedEvent
+    | HistoryCompressionStartEvent
+    | HistoryCompressionEndEvent
     | ResultEvent
 )
 
@@ -114,6 +213,7 @@ class ProviderQueryOptions:
     """Caller-prepared execution input; an output schema requests final shaping."""
 
     prompt: str
+    owner_id: str | None = field(default=None, kw_only=True)
     system_prompt: str
     max_turns: int
     cwd: str
@@ -167,7 +267,9 @@ class AgentProvider(ABC):
     def name(self) -> str: ...
 
     @abstractmethod
-    def query(self, options: ProviderQueryOptions) -> AsyncIterator[ProviderEvent]: ...
+    def query(
+        self, options: ProviderQueryOptions, *, streaming: bool = True
+    ) -> AsyncIterator[ProviderEvent]: ...
 
     async def aclose(self) -> None:
         """Release provider-owned async resources, if any."""

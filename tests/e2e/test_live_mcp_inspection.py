@@ -11,7 +11,8 @@ from lightspeed_agent_core.execution_types import (
     ProviderEvent,
     ProviderQueryOptions,
     ResultEvent,
-    TextDeltaEvent,
+    StreamChunkType,
+    StreamTextEvent,
     ToolCallEvent,
     ToolResultEvent,
 )
@@ -49,7 +50,7 @@ async def test_live_mcp_inspection(
     async def consume() -> None:
         async with (
             asyncio.timeout(90),
-            aclosing(executor.streaming_query(request=request)) as stream,
+            aclosing(executor.streaming_query(request=request, streaming=True)) as stream,
         ):
             async for event in stream:
                 events.append(event)
@@ -78,6 +79,8 @@ async def test_live_mcp_inspection(
         assert len(tool_calls) == len(results) == 1
         call_index, call = tool_calls[0]
         result_index, tool_result = results[0]
+        assert call.type is StreamChunkType.TOOL_CALL
+        assert tool_result.type is StreamChunkType.TOOL_RESULT
         assert call.name == tool
         assert call.call_id
         assert tool_result.call_id == call.call_id
@@ -85,10 +88,11 @@ async def test_live_mcp_inspection(
         assert "MCP_STATUS_731" in tool_result.output
         terminal = events[-1]
         assert isinstance(terminal, ResultEvent)
+        assert terminal.type == "result"
         assert sum(isinstance(event, ResultEvent) for event in events) == 1
         answer = "".join(
-            event.text for event in events[result_index + 1 :] if isinstance(event, TextDeltaEvent)
+            event.text for event in events[result_index + 1 :] if isinstance(event, StreamTextEvent)
         )
         assert "MCP_STATUS_731" in answer
-        streamed = "".join(event.text for event in events if isinstance(event, TextDeltaEvent))
+        streamed = "".join(event.text for event in events if isinstance(event, StreamTextEvent))
         assert streamed == terminal.text

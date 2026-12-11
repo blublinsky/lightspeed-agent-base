@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator, validate
 from lightspeed_agent_core.execution_types import (
     ProviderQueryOptions,
     ResultEvent,
-    TextDeltaEvent,
+    StreamTextEvent,
     ToolCallEvent,
     ToolResultEvent,
 )
@@ -33,13 +33,18 @@ async def test_chat_streams_real_model_response(
         max_turns=20,
         cwd=str(tmp_path),
     )
-    async with asyncio.timeout(90), aclosing(executor.streaming_query(request=request)) as stream:
+    async with (
+        asyncio.timeout(90),
+        aclosing(executor.streaming_query(request=request, streaming=True)) as stream,
+    ):
         events = [event async for event in stream]
     assert not any(isinstance(event, (ToolCallEvent, ToolResultEvent)) for event in events)
     terminal = events[-1]
     assert isinstance(terminal, ResultEvent)
+    assert terminal.type == "result"
     assert sum(isinstance(event, ResultEvent) for event in events) == 1
-    deltas = [event.text for event in events[:-1] if isinstance(event, TextDeltaEvent)]
+    deltas = [event.text for event in events[:-1] if isinstance(event, StreamTextEvent)]
+    assert all(event.type == "text" for event in events if isinstance(event, StreamTextEvent))
     assert deltas
     assert "".join(deltas).strip() == terminal.text.strip() == "CORE_CHAT_OK"
     assert terminal.input_tokens
@@ -89,7 +94,7 @@ async def test_batch_converts_schema_and_shapes_plain_text_draft(
     drafts = []
 
     def observe(event: object) -> None:
-        if isinstance(event, TextDeltaEvent):
+        if isinstance(event, StreamTextEvent):
             drafts.append(event.text)
 
     async with asyncio.timeout(90):

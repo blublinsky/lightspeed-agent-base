@@ -1839,11 +1839,11 @@ class TestEventMapping:
             provider, _base_options(cwd=str(tmp_path), tool_output_inspection_enabled=False)
         )
 
-        assert [event.type for event in events[:4]] == [
+        assert [event.type for event in events] == [
             "thinking_delta",
             "thinking_delta",
-            "content_block_stop",
             "text_delta",
+            "result",
         ]
         reasoning = "".join(
             event.thinking for event in events if isinstance(event, ThinkingDeltaEvent)
@@ -3630,3 +3630,127 @@ async def test_executor_wires_trusted_mcp_tool_to_inspection(
     )
     assert '<tool_data source="search">' in result_message.content
     assert "admin@example.com" not in result_message.content
+
+
+@pytest.mark.asyncio
+async def test_executor_stops_after_parallel_inspection_rejects_one_result(tmp_path: Path) -> None:
+    import asyncio
+
+    from langchain_core.messages import AIMessage
+
+    from lightspeed_agent_core.executor import AgentExecutor
+    from lightspeed_agent_core.inspection.errors import ToolResultSafetyInspectionFailed
+
+    (tmp_path / "accepted.txt").write_text("accepted sibling content\n")
+    (tmp_path / "rejected.txt").write_text("rejected sibling content\n")
+    model, model_inputs = _capturing_fake_chat_model(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    _read_file_call("accepted", str(tmp_path / "accepted.txt")),
+                    _read_file_call("rejected", str(tmp_path / "rejected.txt")),
+                ],
+            ),
+            AIMessage(content="Unexpected second model turn"),
+        ]
+    )
+    accepted = asyncio.Event()
+    inspected: list[str] = []
+
+    async def inspect(
+        _client: Any, *, tool_call_id: str, result_type: str, value: Any, **_kwargs: Any
+    ) -> Any:
+        assert result_type == "result"
+        assert f"{tool_call_id} sibling content" in str(value)
+        if tool_call_id == "accepted":
+            inspected.append(tool_call_id)
+            accepted.set()
+            return SimpleNamespace(passed=True)
+        assert tool_call_id == "rejected"
+        await accepted.wait()
+        inspected.append(tool_call_id)
+        return SimpleNamespace(passed=False)
+
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+    )
+    events: list[Any] = []
+
+    async def consume() -> None:
+        async with asyncio.timeout(5):
+            async for event in executor.streaming_query(
+                request=_base_options(cwd=str(tmp_path), tool_output_inspection_enabled=True)
+            ):
+                events.append(event)
+
+    with (
+        patch("lightspeed_agent_core.inspection.inspector.inspect_tool_result", new=inspect),
+        patch("lightspeed_agent_core.providers.deepagents._shape_structured_output") as finalize,
+        pytest.raises(ToolResultSafetyInspectionFailed),
+    ):
+        await consume()
+
+    assert inspected == ["accepted", "rejected"]
+    assert {event.call_id for event in events if isinstance(event, ToolCallEvent)} == {
+        "accepted",
+        "rejected",
+    }
+    assert not any(isinstance(event, (ToolResultEvent, ResultEvent)) for event in events)
+    assert len(model_inputs) == 1
+    finalize.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_closing_chat_stream_discards_pending_approval(tmp_path: Path) -> None:
+    import asyncio
+    from contextlib import aclosing
+
+    from langchain_core.messages import AIMessage
+
+    from lightspeed_agent_core.execution_types import ApprovalRequestedEvent
+    from lightspeed_agent_core.executor import (
+        AgentExecutor,
+        ChatExecutionConfig,
+        ToolApprovalResponse,
+    )
+    from lightspeed_agent_core.interaction.pending_response import (
+        InMemoryPendingResponseStore,
+        ResponseSetResult,
+    )
+    from lightspeed_agent_core.interaction.tool_approval import ApprovalType
+
+    model, model_inputs = _capturing_fake_chat_model(
+        [AIMessage(content="", tool_calls=[_read_file_call("read", "/probe.txt")])]
+    )
+    store = InMemoryPendingResponseStore[bool]()
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+        chat_config=ChatExecutionConfig(approval_type=ApprovalType.ALWAYS),
+        approval_store=store,
+    )
+    request = _base_options(cwd=str(tmp_path), tool_output_inspection_enabled=False)
+    request.owner_id = "owner"
+    approval = None
+    with patch("deepagents.backends.FilesystemBackend.read") as read:
+        async with (
+            asyncio.timeout(5),
+            aclosing(executor.streaming_query(request=request)) as stream,
+        ):
+            async for event in stream:
+                if isinstance(event, ApprovalRequestedEvent):
+                    approval = event
+                    break
+        read.assert_not_called()
+    assert approval is not None
+    assert (
+        executor.submit_interaction_response(
+            request_id=approval.approval_id, owner_id="owner", response=ToolApprovalResponse.APPROVE
+        )
+        is ResponseSetResult.NOT_FOUND
+    )
+    assert len(model_inputs) == 1
