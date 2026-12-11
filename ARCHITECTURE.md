@@ -49,6 +49,14 @@ Execution mode and consumption style are independent: mode governs schema
 behavior, while the executor method controls how the caller receives events.
 
 
+## RHOKP documentation search
+
+`providers/rhokp_mcp.py` wraps an already-admitted RHOKP search tool. The host supplies the cluster version, optional ROSA product, and maximum result count. Base sends the product and major/minor version filters, preserves the `search` tool name, adds the `docs_url` alias, and returns deduplicated citation records in the `referenced_documents` artifact. Base does not discover or authenticate the RHOKP endpoint for this adapter.
+
+When Base discovers MCP tools through `ProviderQueryOptions.mcp_servers`, the host can set `trusted_mcp_tools=["search"]` to skip tool-result inspection for an approved search tool. This is trusted host configuration, not a client option or an admission grant. Names must resolve to admitted MCP tools and be unique in the run. Redaction and model-facing result wrapping still apply. Leave the list empty for ordinary MCP tools.
+
+The OLS runtime cutover will consume the published adapter, map citation records to `RagChunk`, preserve OLS first-party registration metadata, and remove the service's in-tree copy. OLS retains its HTTP and SSE contract. Sandbox may reuse the adapter without bringing in OLS dependencies.
+
 ## Chat approval host integration
 
 Configure `AgentExecutor` with `ChatExecutionConfig` and a host-owned `PendingResponseStore[bool]` shared with the reply handler. Pass the authenticated caller's ID as `ProviderQueryOptions.owner_id`. The stream defaults to interactive chat; pass `streaming=False` for non-interactive chat so only explicitly read-only tools can run. Batch bypasses the chat policy.
@@ -68,3 +76,37 @@ OLS retains the existing HTTP/SSE contract. Its adapter and shared inspection qu
 | Quota and auxiliary calls | The service owns the limiter and quota response. | Base's terminal totals are not a pre-dispatch quota gate. Do not assume they cover every auxiliary call: inspection uses a separate client path and does not currently report through `InvocationUsage`. Per-call usage and the host-supplied gate are tracked in [OLS-5061](https://redhat.atlassian.net/browse/OLS-5061). |
 
 During service cutover, adapt Base usage to the existing OLS response and accounting contract. Do not reconstruct OLS's internal budget categories from the Base estimates or count the tool estimate as additional provider-reported input usage.
+
+## Conversation history and compaction
+
+For models whose profile provides `max_input_tokens`, Base triggers proactive summarization at 50% of that limit and retains recent messages up to roughly 10% of the limit. When no such profile limit is available, DeepAgents defaults to a 170,000 estimated-token trigger and keeps the last six messages. These are summarization settings, not hard input limits.
+
+Hosts can pass two optional, keyword-only positive integers to `AgentExecutor`:
+
+- `max_input_tokens` overrides the resolved model profile’s input limit. Base uses it to calculate the 50% compaction trigger and roughly 10% recent-message retention. If omitted, Base uses the model profile or the unprofiled fallback above.
+- `max_output_tokens` overrides the model route’s output cap. If omitted, the route’s existing setting is unchanged.
+
+During the OLS cutover, derive the input limit from the configured context window after reserving response capacity, and pass the configured response limit separately as the output cap. These are constructor options, not `LLMProvider` CR fields. Base does not add a separate tool-token budget.
+
+In chat mode, pass prior user/assistant pairs in `ProviderQueryOptions.history` and the current user turn separately in `prompt`. Base prechecks the supplied history once before starting the DeepAgents graph, using the summarization middleware’s trigger and retention rules. The graph starts with one user prompt containing the selected history followed by the current question. Dropped history is not passed to the graph. Batch mode rejects nonempty history. With no history, Base passes the current prompt unchanged. The terminal `ResultEvent.compacted_history` contains the original prior pairs if unchanged, or a summary plus retained prior pairs when the compaction cutoff does not include the current turn. The current answer is in `ResultEvent.text`; internal summary output does not stream as answer text. The host persists the returned prior history and records the current turn separately.
+
+`streaming_query()` yields `history_compression_start` (`status: started`) before summarization and `history_compression_end` (`status: completed`, `duration_ms`) after Base selects the history for the prompt. `batch_query()` reports the same events via `on_event` and returns the same terminal result contract. For proactive summarization, retry transient errors up to three attempts with a 20-second timeout per attempt. If no summary is available, continue with the recent messages that fit and return the original prior history (or the last safe replacement). Emit the normal completion event when fallback history is ready. Only the initial main-model precheck uses the public history compaction contract. Later in-run compaction and reactive overflow recovery stay internal: it does not emit public compaction events or replace returned prior history. No compaction emits neither event; an aborted compaction without fallback emits no completion. OLS maps the typed events to its existing SSE payloads.
+
+The existing live OpenAI CI lane checks unchanged short history, compacted long history, and ordered start/end events. Offline tests cover both executor APIs, including summary failure followed by a tool round.
+
+## Distribution
+
+The core is developed and released independently of its hosts. Releases are
+explicit, versioned source distributions attached to GitHub releases. Consumers
+adopt a release on their own schedule by pinning its HTTPS URL and SHA-256;
+merging a core change does not update either host. See
+[Versioning and releases](AGENTS.md#versioning-and-releases) for the procedure.
+
+## Provider adapter design
+
+Routing and SDK construction live outside the DeepAgents adapter. The adapter
+uses the resolved route and translates SDK output into the shared event model.
+Provider SDKs are loaded lazily so callers can install only the extras they need.
+Native OpenAI and Bedrock Mantle use the OpenAI Responses API; compatible
+endpoints such as vLLM use Chat Completions. A LiteLLM proxy is an endpoint for
+existing OpenAI-compatible or Anthropic routes, not a separate provider mode.

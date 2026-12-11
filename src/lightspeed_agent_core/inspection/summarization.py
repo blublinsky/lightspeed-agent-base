@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
 from collections.abc import Sequence
 from typing import Any
 
 from langchain_core.messages import AnyMessage, ToolMessage, get_buffer_string
+from langchain_core.runnables import RunnableConfig
 
 from lightspeed_agent_core.inspection.tool_data import (
     TOOL_DATA_TRUST_INSTRUCTION,
@@ -51,6 +54,9 @@ def _format_summary_messages(messages: Sequence[AnyMessage]) -> str:
     return formatted
 
 
+logger = logging.getLogger(__name__)
+
+
 def create_tool_data_summarization_middleware(model: Any, backend: Any) -> Any:
     """Create a DeepAgents summarizer that preserves tool-output boundaries.
 
@@ -90,13 +96,72 @@ def create_tool_data_summarization_middleware(model: Any, backend: Any) -> Any:
             )
             return response.text.strip()
 
+        def history_cutoff(self, messages: list[AnyMessage], system_message: Any) -> int:
+            tokens = self._count_tokens(messages, system_message, None)
+            if not self._should_summarize(messages, tokens):
+                return 0
+            return self._determine_cutoff_index(messages)
+
         async def _acreate_summary(self, messages_to_summarize: list[AnyMessage]) -> str:
-            prompt = self._summary_prompt(messages_to_summarize)
+            return await self._invoke_summary(messages_to_summarize)
+
+        async def _invoke_summary(
+            self,
+            messages: list[AnyMessage],
+            *,
+            config: RunnableConfig | None = None,
+            reject_truncated: bool = False,
+        ) -> str:
             response = await self._lc_helper._summary_model.ainvoke(
-                prompt,
-                config={"metadata": {"lc_source": "summarization", **internal_call_metadata()}},
+                self._summary_prompt(messages),
+                config={
+                    **(config or {}),
+                    "metadata": {"lc_source": "summarization", **internal_call_metadata()},
+                },
             )
+            if reject_truncated:
+                metadata = response.response_metadata
+                if (
+                    metadata.get("finish_reason") in ("length", "MAX_TOKENS", "max_tokens")
+                    or metadata.get("stop_reason") == "max_tokens"
+                    or metadata.get("status") == "incomplete"
+                ):
+                    logger.warning("History summary was truncated; using recent messages")
+                    return ""
             return response.text.strip()
+
+        async def summarize_prior_history(
+            self, messages: list[AnyMessage], *, config: RunnableConfig
+        ) -> str | None:
+            for attempt in range(3):
+                try:
+                    async with asyncio.timeout(20):
+                        summary = await self._invoke_summary(
+                            messages, config=config, reject_truncated=True
+                        )
+                    return summary or None
+                except Exception as exc:
+                    transient = isinstance(exc, TimeoutError) or any(
+                        marker in str(exc).lower()
+                        for marker in (
+                            "timeout",
+                            "timed out",
+                            "connection",
+                            "rate limit",
+                            "too many requests",
+                            "503",
+                            "502",
+                            "429",
+                        )
+                    )
+                    if not transient or attempt == 2:
+                        logger.warning(
+                            "History summarization failed; using recent messages (%s)",
+                            type(exc).__name__,
+                        )
+                        return None
+                    await asyncio.sleep(2**attempt)
+            return None
 
     defaults = compute_summarization_defaults(model)
     summary_prompt = DEEPAGENTS_DEFAULT_SUMMARY_PROMPT.replace(
@@ -108,7 +173,7 @@ def create_tool_data_summarization_middleware(model: Any, backend: Any) -> Any:
     return ToolDataSummarizationMiddleware(
         model=model,
         backend=backend,
-        trigger=defaults["trigger"],
+        trigger=("fraction", 0.50) if defaults["trigger"][0] == "fraction" else defaults["trigger"],
         keep=defaults["keep"],
         token_counter=count_tokens_approximately,
         summary_prompt=summary_prompt,
