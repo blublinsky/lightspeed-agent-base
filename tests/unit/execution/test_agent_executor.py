@@ -47,6 +47,7 @@ def test_constructor_routes_without_mode_and_forwards_policy(
     resolver.assert_called_once_with(model_family=family)
     provider_constructor.assert_called_once_with(
         model_route=route,
+        max_input_tokens=None,
         mode=mode,
         filesystem=TEST_FILESYSTEM,
         tool_output_redaction_enabled=False,
@@ -81,6 +82,7 @@ async def test_validated_route_reuses_provider_stream(
     assert [event async for event in executor.streaming_query(request=query)][-1] is result
     constructor.assert_called_once_with(
         model_route=route,
+        max_input_tokens=None,
         mode="batch",
         filesystem=TEST_FILESYSTEM,
         tool_output_redaction_enabled=True,
@@ -249,3 +251,24 @@ async def test_chat_streams_before_completion_and_closes_model_client(
             assert sum(isinstance(event, ResultEvent) for event in remaining) == 1
 
     client.aclose.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize(("input_limit", "output_limit"), [(2000, None), (None, 100), (2000, 100)])
+def test_optional_token_overrides(
+    monkeypatch: pytest.MonkeyPatch, input_limit: int | None, output_limit: int | None
+) -> None:
+    provider = Mock()
+    monkeypatch.setattr("lightspeed_agent_core.executor.DeepAgentsProvider", provider)
+    route = make_model_route(Mock())
+    original = route.model_parameters.max_output_tokens
+    AgentExecutor(
+        mode="chat",
+        filesystem=TEST_FILESYSTEM,
+        model_route=route,
+        max_input_tokens=input_limit,
+        max_output_tokens=output_limit,
+    )
+    kwargs = provider.call_args.kwargs
+    assert kwargs["max_input_tokens"] == input_limit
+    assert kwargs["model_route"].model_parameters.max_output_tokens == (output_limit or original)
+    assert route.model_parameters.max_output_tokens == original

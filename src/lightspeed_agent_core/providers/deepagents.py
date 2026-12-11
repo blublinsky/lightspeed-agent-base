@@ -31,6 +31,8 @@ from lightspeed_agent_core.execution_types import (
     ApprovalRequestedEvent,
     ContentBlockStopEvent,
     ExecutionMode,
+    HistoryCompressionEndEvent,
+    HistoryCompressionStartEvent,
     MCPInitializationError,
     MCPToolNameCollisionError,
     ProviderEvent,
@@ -951,11 +953,13 @@ class DeepAgentsProvider(AgentProvider):
         tool_output_redaction_enabled: bool = True,
         approval_type: ApprovalType = ApprovalType.NEVER,
         approval_timeout_seconds: float = 600,
+        max_input_tokens: int | None = None,
         approval_store: PendingResponseStore[bool] | None = None,
     ) -> None:
         if mode not in ("chat", "batch"):
             raise ValueError(f"Unsupported execution mode: {mode!r}")
         self._model_route = model_route
+        self._max_input_tokens = max_input_tokens
         self._mode = mode
         self._approval_type = approval_type
         self._approval_timeout_seconds = approval_timeout_seconds
@@ -982,6 +986,8 @@ class DeepAgentsProvider(AgentProvider):
         # Per-run input for the chat approval middleware; batch does not use it.
         if self._mode == "chat" and options.output_schema is not None:
             raise ValueError("Chat mode does not accept an output schema")
+        if self._mode == "batch" and options.history:
+            raise ValueError("Batch mode does not accept conversation history")
         parent_context = otel_context.get_current()
 
         from deepagents import create_deep_agent
@@ -1084,6 +1090,11 @@ class DeepAgentsProvider(AgentProvider):
             self._model_route.model_parameters, options.reasoning_config
         )
         try:
+            if self._max_input_tokens is not None:
+                chat_model.profile = {
+                    **(chat_model.profile or {}),
+                    "max_input_tokens": self._max_input_tokens,
+                }
             skills_root = None
             input_permissions: list[Any] = []
             backend: CompositeBackend | StateBackend
@@ -1121,10 +1132,11 @@ class DeepAgentsProvider(AgentProvider):
                 if subagent_system_prompt
                 else instruction
             )
+            effective_system_prompt = f"{options.system_prompt}\n{instruction}"
             agent_kwargs: dict[str, Any] = {
                 "model": chat_model,
                 "backend": backend,
-                "system_prompt": f"{options.system_prompt}\n{instruction}",
+                "system_prompt": effective_system_prompt,
                 "permissions": input_permissions,
             }
 
@@ -1235,11 +1247,15 @@ class DeepAgentsProvider(AgentProvider):
                 on_tool_result=retain_tool_result,
                 trusted_tool_names=trusted_tool_names,
             )
+            compacted_history = options.history if self._mode == "chat" else None
             summarization_middleware = create_tool_data_summarization_middleware(
                 chat_model, backend
             )
             agent_kwargs["middleware"] = [inspection_middleware, summarization_middleware]
-            subagent_middleware = [inspection_middleware, summarization_middleware]
+            subagent_middleware = [
+                inspection_middleware,
+                create_tool_data_summarization_middleware(chat_model, backend),
+            ]
             subagent_spec["middleware"] = subagent_middleware
             if self._mode == "chat":
                 from langchain.agents.middleware import wrap_tool_call
@@ -1415,7 +1431,56 @@ class DeepAgentsProvider(AgentProvider):
             thinking_active = False
             pending_tool_results: list[tuple[str, str, str, Any, ToolResultEvent]] = []
             pending_tool_call_chunk: Any | None = None
-            input_state = {"messages": [{"role": "user", "content": options.prompt}]}
+            prompt = options.prompt
+            if options.history:
+                from langchain_core.messages import (
+                    AIMessage,
+                    HumanMessage,
+                    SystemMessage,
+                    get_buffer_string,
+                )
+
+                prior = [
+                    message
+                    for user, assistant in options.history
+                    for message in (HumanMessage(content=user), AIMessage(content=assistant))
+                ]
+                message_cutoff = summarization_middleware.history_cutoff(
+                    [*prior, HumanMessage(content=prompt)],
+                    SystemMessage(content=effective_system_prompt),
+                )
+                # Round forward to a whole prior turn without including the current question.
+                cutoff = min(len(options.history), (message_cutoff + 1) // 2)
+                selected_history = options.history
+                if cutoff > 0:
+                    started = time.perf_counter()
+                    yield HistoryCompressionStartEvent()
+                    summary_text = await summarization_middleware.summarize_prior_history(
+                        prior[: 2 * cutoff], config={"callbacks": [usage]}
+                    )
+                    selected_history = options.history[cutoff:]
+                    if summary_text:
+                        selected_history = (
+                            ("Conversation summary", summary_text),
+                            *selected_history,
+                        )
+                        compacted_history = selected_history
+                    elif not selected_history:
+                        selected_history = options.history[-1:]
+                    yield HistoryCompressionEndEvent(
+                        duration_ms=round((time.perf_counter() - started) * 1000, 2)
+                    )
+                transcript = get_buffer_string(
+                    [
+                        message
+                        for user, assistant in selected_history
+                        for message in (HumanMessage(content=user), AIMessage(content=assistant))
+                    ],
+                    human_prefix="User",
+                    ai_prefix="Assistant",
+                )
+                prompt = f"Conversation history:\n{transcript}\n\nCurrent question:\n{prompt}"
+            input_state = {"messages": [{"role": "user", "content": prompt}]}
 
             def flush_pending_tool_calls() -> list[ProviderEvent]:
                 nonlocal pending_tool_call_chunk
@@ -1459,6 +1524,8 @@ class DeepAgentsProvider(AgentProvider):
                         continue
 
                     msg, _stream_metadata = data
+                    if _stream_metadata.get("lc_source") == "summarization":
+                        continue
                     if msg.type in ("ai", "AIMessageChunk"):
                         if pending_tool_results:
                             raise ToolResultSafetyInspectionFailed()
@@ -1613,4 +1680,5 @@ class DeepAgentsProvider(AgentProvider):
             tool_tokens=summary.tool_tokens,
             peak_input_tokens=summary.peak_input_tokens,
             response_model=summary.model,
+            compacted_history=compacted_history,
         )

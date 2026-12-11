@@ -179,6 +179,7 @@ class HistoryCompressionStartEvent:
     type: Literal[StreamChunkType.HISTORY_COMPRESSION_START] = field(
         default=StreamChunkType.HISTORY_COMPRESSION_START, init=False
     )
+    status: Literal["started"] = field(default="started", init=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -188,6 +189,7 @@ class HistoryCompressionEndEvent:
     type: Literal[StreamChunkType.HISTORY_COMPRESSION_END] = field(
         default=StreamChunkType.HISTORY_COMPRESSION_END, init=False
     )
+    status: Literal["completed"] = field(default="completed", init=False)
     duration_ms: float
 
 
@@ -213,6 +215,7 @@ class ProviderQueryOptions:
     """Caller-prepared execution input; an output schema requests final shaping."""
 
     prompt: str
+    history: tuple[tuple[str, str], ...] = field(default=(), kw_only=True)
     owner_id: str | None = field(default=None, kw_only=True)
     system_prompt: str
     max_turns: int

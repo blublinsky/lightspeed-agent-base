@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -69,6 +69,8 @@ class AgentExecutor:
         filesystem: DeepAgentsFilesystemPolicy,
         model_family: ResolvedModelFamily | None = None,
         model_route: ResolvedModelRoute | None = None,
+        max_input_tokens: int | None = None,
+        max_output_tokens: int | None = None,
         tool_output_redaction_enabled: bool = True,
         chat_config: ChatExecutionConfig | None = None,
         approval_store: PendingResponseStore[bool] | None = None,
@@ -82,12 +84,27 @@ class AgentExecutor:
         elif model_family is not None:
             raise ValueError("Provide either model_family or model_route, not both")
 
+        for name, limit in (
+            ("max_input_tokens", max_input_tokens),
+            ("max_output_tokens", max_output_tokens),
+        ):
+            if limit is not None and (type(limit) is not int or limit <= 0):
+                raise ValueError(f"{name} must be a positive integer")
+        if max_output_tokens is not None:
+            model_route = replace(
+                model_route,
+                model_parameters=replace(
+                    model_route.model_parameters, max_output_tokens=max_output_tokens
+                ),
+            )
+
         # Capture setup policy separately from the per-call chat mode.
         # The host shares this store across the chat run and the reply endpoint.
         self._approval_store = approval_store
         self._continuation_store = continuation_store
         self._provider = DeepAgentsProvider(
             model_route=model_route,
+            max_input_tokens=max_input_tokens,
             mode=mode,
             filesystem=filesystem,
             tool_output_redaction_enabled=tool_output_redaction_enabled,

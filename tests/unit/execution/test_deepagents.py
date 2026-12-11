@@ -3391,8 +3391,11 @@ async def test_query_attaches_supplied_usage_collector_to_stream_callbacks() -> 
             mode="batch",
             filesystem=TEST_FILESYSTEM,
         )
-        await _collect_events(provider, _base_options(usage=collector))
+        events = await _collect_events(provider, _base_options(usage=collector))
 
+    terminal = events[-1]
+    assert isinstance(terminal, ResultEvent)
+    assert terminal.compacted_history is None
     assert collector in captured["config"]["callbacks"]
 
 
@@ -3754,3 +3757,179 @@ async def test_closing_chat_stream_discards_pending_approval(tmp_path: Path) -> 
         is ResponseSetResult.NOT_FOUND
     )
     assert len(model_inputs) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False], ids=["stream", "batch"])
+@pytest.mark.parametrize(
+    "compaction", ["proactive", "none", "reactive", "fallback", "fallback-tool", "truncated"]
+)
+async def test_executor_returns_compacted_prior_history(
+    tmp_path: Path, *, streaming: bool, compaction: str
+) -> None:
+    import httpx
+    from langchain_core.exceptions import ContextOverflowError
+    from langchain_core.messages import AIMessage
+    from openai import BadRequestError
+
+    from lightspeed_agent_core.execution_types import (
+        HistoryCompressionEndEvent,
+        HistoryCompressionStartEvent,
+    )
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    fixture = tmp_path / "fixture.txt"
+    fixture.write_text("tool output")
+    model, inputs = _capturing_fake_chat_model(
+        (
+            [AIMessage(content="", tool_calls=[_read_file_call("read", str(fixture))])]
+            if compaction == "fallback-tool"
+            else []
+        )
+        + (
+            [
+                AIMessage(
+                    content="Earlier turns summarized.",
+                    usage_metadata={"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
+                )
+            ]
+            if compaction == "proactive"
+            else (
+                [
+                    AIMessage(
+                        content="Partial summary", response_metadata={"finish_reason": "length"}
+                    )
+                ]
+                if compaction == "truncated"
+                else []
+            )
+        )
+        + [
+            AIMessage(
+                content="Current answer.",
+                usage_metadata={"input_tokens": 20, "output_tokens": 6, "total_tokens": 26},
+            )
+        ]
+    )
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+    )
+    request = _base_options(
+        cwd=str(tmp_path),
+        prompt="Current question?",
+        history=tuple((f"Prior question {i}", f"Prior answer {i}") for i in range(12)),
+        tool_output_inspection_enabled=False,
+    )
+    events: list[Any] = []
+    from deepagents.middleware import summarization
+
+    defaults = summarization.compute_summarization_defaults(model)
+    generate = type(model)._generate
+
+    def reject_first_request(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            compaction in {"fallback", "fallback-tool"}
+            and len(args[0]) == 1
+            and "Current question:" not in args[0][-1].text
+        ):
+            inputs.append(args[0])
+            raise ValueError("summary unavailable")
+        if compaction == "reactive" and not inputs:
+            inputs.append(args[0])
+            raise BadRequestError(
+                "Maximum context length exceeded",
+                response=httpx.Response(
+                    400, request=httpx.Request("POST", "https://example.invalid")
+                ),
+                body={"code": "context_length_exceeded"},
+            )
+        return generate(self, *args, **kwargs)
+
+    with (
+        patch.object(type(model), "_generate", reject_first_request),
+        patch.object(
+            summarization,
+            "compute_summarization_defaults",
+            return_value={
+                **defaults,
+                "trigger": (
+                    "messages",
+                    {"proactive": 20, "fallback": 20, "fallback-tool": 20, "truncated": 20}.get(
+                        compaction, 100
+                    ),
+                ),
+                "keep": ("messages", 5),
+            },
+        ),
+    ):
+        if compaction == "reactive":
+
+            async def consume_overflow() -> None:
+                if streaming:
+                    async for event in executor.streaming_query(request=request):
+                        events.append(event)
+                else:
+                    await executor.batch_query(request=request, on_event=events.append)
+
+            with pytest.raises(ContextOverflowError):
+                await consume_overflow()
+            assert not events
+            return
+        if streaming:
+            events = [event async for event in executor.streaming_query(request=request)]
+            result = events[-1]
+        else:
+            result = await executor.batch_query(request=request, on_event=events.append)
+
+    assert isinstance(result, ResultEvent)
+    assert result.text == "Current answer."
+    assert result.input_tokens == (30 if compaction == "proactive" else 20)
+    assert result.output_tokens == (10 if compaction == "proactive" else 6)
+    assert any(message.text.endswith("Current question?") for message in inputs[-1])
+    if compaction == "none":
+        assert result.compacted_history == request.history
+        assert not any(
+            isinstance(event, (HistoryCompressionStartEvent, HistoryCompressionEndEvent))
+            for event in events
+        )
+        return
+    if compaction in {"fallback", "fallback-tool", "truncated"}:
+        assert not any("Partial summary" in message.text for message in inputs[-1])
+        assert result.compacted_history == request.history
+        assert any("Prior question 11" in message.text for message in inputs[-1])
+        assert not any("Prior question 0" in message.text for message in inputs[-1])
+    else:
+        assert result.compacted_history is not None
+        assert "Earlier turns summarized." in str(result.compacted_history)
+        assert "Current question?" not in str(result.compacted_history)
+        assert "Current answer." not in str(result.compacted_history)
+    compression = [
+        event
+        for event in events
+        if isinstance(event, (HistoryCompressionStartEvent, HistoryCompressionEndEvent))
+    ]
+    assert [event.type for event in compression] == [
+        "history_compression_start",
+        "history_compression_end",
+    ]
+    assert [event.status for event in compression] == ["started", "completed"]
+    assert compression[-1].duration_ms >= 0
+
+
+@pytest.mark.asyncio
+async def test_batch_mode_rejects_conversation_history() -> None:
+    from lightspeed_agent_core.executor import AgentExecutor
+
+    model_factory = Mock()
+    executor = AgentExecutor(
+        mode="batch",
+        model_route=make_model_route(model_factory),
+        filesystem=TEST_FILESYSTEM,
+    )
+    with pytest.raises(ValueError, match="Batch mode does not accept conversation history"):
+        await executor.batch_query(
+            request=_base_options(history=(("prior question", "prior answer"),))
+        )
+    model_factory.assert_not_called()

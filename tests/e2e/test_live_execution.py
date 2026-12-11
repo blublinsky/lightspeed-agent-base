@@ -97,7 +97,8 @@ async def test_batch_converts_schema_and_shapes_plain_text_draft(
         if isinstance(event, StreamTextEvent):
             drafts.append(event.text)
 
-    async with asyncio.timeout(90):
+    # This live check covers both the draft and the separate formatting call.
+    async with asyncio.timeout(240):
         terminal = await executor.batch_query(request=request, on_event=observe)
     assert drafts
     try:
@@ -113,3 +114,67 @@ async def test_batch_converts_schema_and_shapes_plain_text_draft(
     assert output == {"checks": [{"name": "ready_probe_731", "count": 3, "passed": True}]}
     assert terminal.input_tokens
     assert terminal.output_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pair_count", [2, 12], ids=["short-history", "long-history"])
+async def test_openai_history_compaction(
+    route: ResolvedModelRoute,
+    filesystem: DeepAgentsFilesystemPolicy,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pair_count: int,
+) -> None:
+    from deepagents.middleware import summarization
+
+    from lightspeed_agent_core.execution_types import (
+        HistoryCompressionEndEvent,
+        HistoryCompressionStartEvent,
+    )
+
+    if route.route != "openai":
+        pytest.skip("Live history compaction is covered on the direct OpenAI route")
+
+    # Use the real DeepAgents trigger with a small message threshold to keep CI cheap.
+    original_defaults = summarization.compute_summarization_defaults
+
+    def defaults(model):
+        return {**original_defaults(model), "trigger": ("messages", 20), "keep": ("messages", 5)}
+
+    monkeypatch.setattr(summarization, "compute_summarization_defaults", defaults)
+    history = tuple((f"What is record {i}?", f"Record {i} is archived.") for i in range(pair_count))
+    executor = AgentExecutor(model_route=route, mode="chat", filesystem=filesystem)
+    request = ProviderQueryOptions(
+        prompt="Reply with exactly CORE_COMPACTION_OK and nothing else.",
+        system_prompt="Follow the requested output format. Do not use tools.",
+        max_turns=20,
+        cwd=str(tmp_path),
+        history=history,
+    )
+    async with asyncio.timeout(120), aclosing(executor.streaming_query(request=request)) as stream:
+        events = [event async for event in stream]
+
+    terminal = events[-1]
+    assert isinstance(terminal, ResultEvent)
+    assert terminal.text.strip() == "CORE_COMPACTION_OK"
+    compression = [
+        event
+        for event in events
+        if isinstance(event, (HistoryCompressionStartEvent, HistoryCompressionEndEvent))
+    ]
+    if pair_count == 2:
+        assert terminal.compacted_history == history
+        assert not compression
+    else:
+        assert terminal.compacted_history
+        assert len(terminal.compacted_history) < len(history)
+        assert terminal.compacted_history[-2:] == history[-2:]
+        assert [event.type for event in compression] == [
+            "history_compression_start",
+            "history_compression_end",
+        ]
+        assert [event.status for event in compression] == ["started", "completed"]
+        end = compression[-1]
+        assert isinstance(end, HistoryCompressionEndEvent)
+        assert end.duration_ms >= 0
