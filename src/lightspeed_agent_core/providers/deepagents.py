@@ -17,7 +17,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast
 from uuid import UUID
 
 from opentelemetry import context as otel_context
@@ -180,8 +180,42 @@ def _json_schema_to_pydantic(schema: dict[str, Any], name: str = "OutputModel") 
     )
 
 
+def _exactly_one_validator(variant_types: Sequence[Any]) -> Any:
+    """Build a validator that accepts a value only when exactly one variant matches."""
+    from pydantic import TypeAdapter, ValidationError
+
+    adapters = [TypeAdapter(variant) for variant in variant_types]
+
+    def validate(value: Any, _handler: Any) -> Any:
+        matches = []
+        for adapter in adapters:
+            try:
+                matches.append(adapter.validate_python(value))
+            except ValidationError:
+                continue
+        if len(matches) != 1:
+            raise ValueError(f"value must match exactly one 'oneOf' schema, matched {len(matches)}")
+        return matches[0]
+
+    return validate
+
+
 def _resolve_field_type(schema: dict[str, Any], name: str) -> Any:
-    json_type = schema.get("type", "string")
+    one_of = schema.get("oneOf")
+    variants = one_of or schema.get("anyOf")
+    if variants:
+        variant_types = tuple(
+            _resolve_field_type(variant, f"{name}_option{index}")
+            for index, variant in enumerate(variants)
+        )
+        union = Union[variant_types]  # type: ignore[valid-type]  # noqa: UP007
+        if one_of:
+            from pydantic import WrapValidator
+
+            return Annotated[union, WrapValidator(_exactly_one_validator(variant_types))]
+        return union
+
+    json_type = schema.get("type", "object" if "properties" in schema else "string")
 
     if json_type == "object":
         return _json_schema_to_pydantic(schema, name.title().replace("_", ""))
