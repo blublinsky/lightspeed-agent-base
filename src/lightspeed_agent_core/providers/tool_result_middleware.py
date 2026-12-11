@@ -195,11 +195,13 @@ class ToolResultInspectionMiddleware(AgentMiddleware[Any, Any, Any]):
         on_accepted: Callable[[Sequence[ToolMessage]], None] | None = None,
         redaction_rules: CompiledRuleSet | None = None,
         on_tool_result: Callable[[ToolMessage, ToolResultEvent], None] | None = None,
+        trusted_tool_names: frozenset[str] = frozenset(),
     ) -> None:
         self._inspector = inspector
         self._on_accepted = on_accepted
         self._redaction_rules = redaction_rules
         self._on_tool_result = on_tool_result
+        self._trusted_tool_names = trusted_tool_names
         self._classified_signatures: set[tuple[str, str, str, str]] = set()
 
     async def awrap_tool_call(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
@@ -238,6 +240,8 @@ class ToolResultInspectionMiddleware(AgentMiddleware[Any, Any, Any]):
                 continue
 
             tool_name = message.name or ""
+            if tool_name in self._trusted_tool_names:
+                continue
             result_type = "error" if message.status == "error" else "result"
             try:
                 signature = tool_result_signature(

@@ -37,6 +37,12 @@ a local test run does not replace it.
 - Report token usage for all model calls, including auxiliary calls such as summarization and inspection. Preserve GenAI tracing and correlation. Export configuration, wire formatting, and quota policy remain host responsibilities.
 - Honor the supplied run deadline and use it to bound inspection. For interactive pause support, the run budget pauses while waiting for a host decision.
 
+## RHOKP adapter (OLS-5126)
+
+- Base owns the reusable RHOKP search adapter and focused tests without importing either host. The adapter takes an admitted search tool and explicit cluster version, optional ROSA product, and result limit. Preserve product/version filtering, fail-closed handling for invalid versions, the `search` identity, the URL alias, and deduplicated citation records.
+- Hosts own configuration, authentication, endpoint admission, discovery and readiness, and first-party registration. During the service runtime cutover, OLS consumes the published adapter, maps citations to its existing response model, preserves first-party metadata, and removes its in-tree adapter. Verify unchanged filtering, citations, and first-party identity without changing the API or SSE contract.
+- `ProviderQueryOptions.trusted_mcp_tools` is an empty-by-default list of unique, host-configured tool names. A name must resolve after MCP admission; listing it cannot admit a tool. Skip only the result inspection classifier for trusted tools. Redaction and wrapping are unchanged. Never populate the list from client input or remote metadata.
+
 ## Planned interactive hooks
 
 These are chat cutover requirements, not prerequisites for standalone batch use:

@@ -1191,11 +1191,14 @@ class DeepAgentsProvider(AgentProvider):
                 }
                 get_stream_writer()({"lightspeed.accepted_tool_results": signatures})
 
+            trusted_tool_names = frozenset(options.trusted_mcp_tools)
+            unresolved_trusted_tools = set(trusted_tool_names)
             inspection_middleware = ToolResultInspectionMiddleware(
                 inspector_callback,
                 on_accepted=(notify_accepted_results if inspector_callback is not None else None),
                 redaction_rules=self._redaction_rules,
                 on_tool_result=retain_tool_result,
+                trusted_tool_names=trusted_tool_names,
             )
             summarization_middleware = create_tool_data_summarization_middleware(
                 chat_model, backend
@@ -1208,6 +1211,10 @@ class DeepAgentsProvider(AgentProvider):
 
             mcp_tools: list[Any] = []
             if options.mcp_servers:
+                if unresolved_trusted_tools and len(
+                    {server.name for server in options.mcp_servers}
+                ) != len(options.mcp_servers):
+                    raise ValueError("Trusted MCP tools require unique server names")
                 from langchain_mcp_adapters.client import MultiServerMCPClient
 
                 from lightspeed_agent_core.connectivity.tls import create_async_http_client
@@ -1249,7 +1256,10 @@ class DeepAgentsProvider(AgentProvider):
                             )
                         tool_owners[tool.name] = server.name
                         mcp_tools.append(tool)
+                        unresolved_trusted_tools.discard(tool.name)
 
+            if unresolved_trusted_tools:
+                raise ValueError("Trusted MCP tool name did not resolve to an admitted tool")
             if mcp_tools:
                 agent_kwargs["tools"] = mcp_tools
 

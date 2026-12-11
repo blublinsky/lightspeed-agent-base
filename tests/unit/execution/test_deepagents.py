@@ -2478,7 +2478,10 @@ class TestEventMapping:
         assert captured_config["recursion_limit"] == 25
 
     @pytest.mark.asyncio
-    async def test_mcp_tools_loaded(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("trusted_name", [None, "get_pod", "delete_pod"])
+    async def test_mcp_tools_loaded(
+        self, monkeypatch: pytest.MonkeyPatch, trusted_name: str | None
+    ) -> None:
         """MCP servers are passed to MultiServerMCPClient and tools merged into agent."""
         monkeypatch.delenv("CLAUDE_CODE_USE_VERTEX", raising=False)
         monkeypatch.delenv("CLAUDE_CODE_USE_BEDROCK", raising=False)
@@ -2517,12 +2520,20 @@ class TestEventMapping:
             allowed_tool_names=("get_pod",),
         )
 
+        options = _base_options(mcp_servers=[mcp_server])
+        if trusted_name:
+            options.trusted_mcp_tools = [trusted_name]
         with _deepagents_provider(
             mock_create,
             MagicMock(),
             mcp_client_cls=mock_mcp_client_cls,
         ) as provider:
-            await _collect_events(provider, _base_options(mcp_servers=[mcp_server]))
+            if trusted_name == "delete_pod":
+                with pytest.raises(ValueError, match="did not resolve to an admitted tool"):
+                    await _collect_events(provider, options)
+                mock_create.assert_not_called()
+                return
+            await _collect_events(provider, options)
 
         mock_mcp_client_cls.assert_called_once()
         server_config = mock_mcp_client_cls.call_args[0][0]
@@ -2533,6 +2544,9 @@ class TestEventMapping:
         mock_create.assert_called_once()
         create_kwargs = mock_create.call_args[1]
         assert create_kwargs["tools"] == [allowed_tool]
+        assert create_kwargs["middleware"][0]._trusted_tool_names == (
+            {trusted_name} if trusted_name else set()
+        )
         mock_mcp_client.get_tools.assert_awaited_once_with(server_name="test-server")
         assert callable(server_config["test-server"]["httpx_client_factory"])
 
@@ -3532,3 +3546,87 @@ async def test_query_includes_structured_output_calls_in_collector_totals() -> N
     result = events[-1]
     assert isinstance(result, ResultEvent)
     assert (result.input_tokens, result.output_tokens) == (8, 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted", [False, True], ids=["inspected", "trusted"])
+async def test_executor_wires_trusted_mcp_tool_to_inspection(
+    tmp_path: Path, *, trusted: bool
+) -> None:
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langchain_core.tools import tool
+
+    from lightspeed_agent_core.executor import AgentExecutor
+    from lightspeed_agent_core.inspection.errors import ToolResultSafetyInspectionFailed
+    from lightspeed_agent_core.inspection.inspector import InspectionResult
+
+    @tool
+    async def search() -> str:
+        """Search the scripted MCP documentation fixture."""
+        return "Documentation contact: admin@example.com"
+
+    model, model_inputs = _capturing_fake_chat_model(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "search", "args": {}, "id": "search-call", "type": "tool_call"}
+                ],
+            ),
+            AIMessage(content="Documentation found."),
+        ]
+    )
+    executor = AgentExecutor(
+        mode="chat",
+        model_route=make_model_route(Mock(return_value=model)),
+        filesystem=TEST_FILESYSTEM,
+    )
+    request = _base_options(
+        cwd=str(tmp_path),
+        mcp_servers=[
+            AdmittedMCPProviderServer(
+                name="fixture", url="https://example.invalid/mcp", allowed_tool_names=("search",)
+            )
+        ],
+        trusted_mcp_tools=["search"] if trusted else [],
+        tool_output_inspection_enabled=True,
+    )
+    inspect = AsyncMock(return_value=InspectionResult(passed=False))
+    mcp = Mock(get_tools=AsyncMock(return_value=[search]))
+    events: list[Any] = []
+
+    async def consume() -> None:
+        async for event in executor.streaming_query(request=request):
+            events.append(event)
+
+    with (
+        patch("langchain_mcp_adapters.client.MultiServerMCPClient", return_value=mcp),
+        patch("lightspeed_agent_core.inspection.inspector.inspect_tool_result", new=inspect),
+    ):
+        if trusted:
+            await consume()
+        else:
+            with pytest.raises(ToolResultSafetyInspectionFailed):
+                await consume()
+
+    mcp.get_tools.assert_awaited_once_with(server_name="fixture")
+    results = [event for event in events if isinstance(event, ToolResultEvent)]
+    if not trusted:
+        inspect.assert_awaited_once()
+        assert inspect.await_args.kwargs["tool_name"] == "search"
+        assert not results
+        assert len(model_inputs) == 1
+        assert not any(isinstance(event, ResultEvent) for event in events)
+        return
+
+    inspect.assert_not_called()
+    assert len(results) == 1
+    assert results[0].redacted
+    assert "admin@example.com" not in results[0].output
+    assert isinstance(events[-1], ResultEvent)
+    assert len(model_inputs) == 2
+    result_message = next(
+        message for message in model_inputs[-1] if isinstance(message, ToolMessage)
+    )
+    assert '<tool_data source="search">' in result_message.content
+    assert "admin@example.com" not in result_message.content

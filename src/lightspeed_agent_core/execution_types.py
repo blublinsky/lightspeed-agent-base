@@ -119,6 +119,8 @@ class ProviderQueryOptions:
     cwd: str
     output_schema: dict[str, Any] | None = None
     mcp_servers: list[AdmittedMCPProviderServer] = field(default_factory=list)
+    # Trusted host configuration only; never populate from client input.
+    trusted_mcp_tools: list[str] = field(default_factory=list, kw_only=True)
     reasoning_config: dict[str, Any] | None = None
     tool_output_inspection_enabled: bool = True
     # Absolute time.monotonic() deadline used to bound tool-result inspection.
