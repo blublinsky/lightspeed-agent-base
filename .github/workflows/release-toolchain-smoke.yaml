@@ -11,14 +11,14 @@ jobs:
           - runner: ubuntu-24.04
             action: pr25
           - runner: ubuntu-26.04
-            action: pr30
+            action: pr25-and-pr30
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v10.4.2
-        if: matrix.action == 'pr25'
+        if: matrix.action != 'pr30'
         with:
           version: '0.8.22'
       - uses: astral-sh/setup-uv@v6
