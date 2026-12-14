@@ -153,7 +153,8 @@ class ResultEvent:
     response_model: str = ""
     step_limit_recovered: bool = False
     referenced_documents: tuple[RHOKPCitation, ...] = field(default=(), kw_only=True)
-    # Replacement prior (query, result) pairs after compaction; None means unchanged.
+    # Prior (query, result) pairs for chat: original on no compaction or fallback,
+    # otherwise summarized plus retained pairs. None for batch.
     # Does not include the current turn, which the caller appends once.
     compacted_history: tuple[tuple[str, str], ...] | None = None
 
