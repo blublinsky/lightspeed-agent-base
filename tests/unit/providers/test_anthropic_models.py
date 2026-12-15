@@ -180,6 +180,7 @@ def test_bedrock_model_preserves_inference_profile_region_endpoint_and_tls(
                 secret_access_key="parameter-secret-key",  # noqa: S106 - test credential
             ),
             base_url="https://bedrock.example.test",
+            api_key="synthetic-bearer",
         ),
         reasoning_config,
     )
@@ -190,6 +191,8 @@ def test_bedrock_model_preserves_inference_profile_region_endpoint_and_tls(
     assert model.thinking == (reasoning_config["thinking"] if reasoning_config else None)
     assert model._client.base_url == "https://bedrock.example.test"
     assert model._async_client.base_url == "https://bedrock.example.test"
+    assert model._client.api_key is None
+    assert model._async_client.api_key is None
     assert model._client.aws_region == "us-west-2"
     assert model._async_client.aws_region == "us-west-2"
     assert model._client.aws_access_key == "parameter-access-key"
@@ -200,6 +203,40 @@ def test_bedrock_model_preserves_inference_profile_region_endpoint_and_tls(
     assert "AWS_SESSION_TOKEN" not in os.environ
     assert model._client._client is http_clients[0]
     assert model._async_client._client is http_clients[1]
+
+
+@pytest.mark.parametrize("key_field", [None, "access_key_id", "secret_access_key"])
+def test_bedrock_bearer_route_and_partial_iam(
+    monkeypatch: pytest.MonkeyPatch, key_field: str | None
+) -> None:
+    from lightspeed_agent_core.providers.model_config import (
+        BedrockCredentialSource,
+        BedrockProviderParameters,
+        ResolvedModelFamily,
+    )
+    from lightspeed_agent_core.providers.model_router import resolve_model_route
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ambient-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret")
+    route = resolve_model_route(
+        model_family=ResolvedModelFamily(
+            "anthropic",
+            (),
+            hosting="bedrock",
+            model="global.anthropic.claude-haiku-5-5",
+            provider=BedrockProviderParameters(region="us-west-2"),
+            credentials=BedrockCredentialSource(**({key_field: "synthetic"} if key_field else {})),
+            api_key="synthetic-bearer",
+        )
+    )
+    if key_field:
+        with pytest.raises(ValueError, match="incomplete AWS key pair"):
+            route.create_model(route.model_parameters)
+        return
+    model = route.create_model(route.model_parameters)
+    assert model._client.api_key == "synthetic-bearer"
+    assert model._async_client.api_key == "synthetic-bearer"
+    assert "synthetic-bearer" not in repr(model)
 
 
 def test_bedrock_role_model_signs_with_refreshable_role_credentials_without_env_mutation(
@@ -892,6 +929,7 @@ def _anthropic_family_for(
         base_url=params.base_url,
         provider=params.provider,
         credentials=params.credentials,
+        api_key=params.api_key,
     )
 
 

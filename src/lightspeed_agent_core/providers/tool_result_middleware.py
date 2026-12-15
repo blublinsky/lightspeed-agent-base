@@ -268,9 +268,18 @@ class ToolResultInspectionMiddleware(AgentMiddleware[Any, Any, Any]):
             except asyncio.CancelledError:
                 raise ToolResultSafetyInspectionFailed() from None
             except Exception:
+                logger.info(
+                    "Tool result inspection outcome=classifier_error result_type=%s", result_type
+                )
                 raise ToolResultSafetyInspectionFailed() from None
 
-            if getattr(outcome, "passed", True) is False:
+            passed = getattr(outcome, "passed", True) is not False
+            logger.info(
+                "Tool result inspection outcome=%s result_type=%s",
+                "benign" if passed else "malicious",
+                result_type,
+            )
+            if not passed:
                 raise ToolResultSafetyInspectionFailed()
             self._classified_signatures.add(signature)
 

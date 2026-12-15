@@ -81,6 +81,7 @@ def _mock_deepagents_modules(
         "deepagents": MagicMock(create_deep_agent=mock_create),
         "deepagents.backends": MagicMock(LocalShellBackend=MagicMock(return_value=mock_backend)),
         "deepagents.middleware": MagicMock(),
+        "deepagents.middleware.filesystem": MagicMock(),
         "deepagents.middleware.subagents": MagicMock(
             GENERAL_PURPOSE_SUBAGENT={
                 "name": "general-purpose",
@@ -2825,7 +2826,10 @@ async def test_provider_discards_rejected_result_but_keeps_safe_source_span(
     span = next(
         span for span in span_exporter.get_finished_spans() if span.name == "execute_tool execute"
     )
-    assert "[REDACTED:email]" in span.attributes["gen_ai.tool.call.result"]
+    assert json.loads(span.attributes["gen_ai.tool.call.result"]) == {
+        "content": "REJECTED [REDACTED:email]"
+    }
+    assert span.status.status_code.name == "UNSET"
     assert "admin@example.com" not in str(span.attributes)
 
 

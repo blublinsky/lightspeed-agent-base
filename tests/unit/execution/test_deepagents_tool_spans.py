@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from unittest.mock import Mock
@@ -52,6 +53,29 @@ async def test_native_tool_span_waits_for_sanitized_result_handoff(span_exporter
     assert span.attributes["lightspeed.tool_output.redacted"] is True
     assert span.attributes["lightspeed.tool_output.redacted_count"] == 1
     assert "PRIVATE-RAW-OUTPUT" not in str(span.attributes)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pending_tool_has_no_result_or_duration(
+    span_exporter: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lightspeed_agent_core.providers import deepagents_telemetry
+
+    duration = Mock()
+    monkeypatch.setattr(deepagents_telemetry, "tool_duration", duration)
+    callback = _create_generation_callback(
+        make_model_route(Mock()), trace.set_span_in_context(trace.INVALID_SPAN), main_name=None
+    )
+    run_id = uuid4()
+    await callback.on_tool_start({"name": "lookup"}, "{}", run_id=run_id, tool_call_id="call")
+    await callback.on_tool_error(asyncio.CancelledError(), run_id=run_id)
+    callback.close_open("CancelledError")
+
+    span = next(s for s in span_exporter.get_finished_spans() if s.name == "execute_tool lookup")
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == "missing_tool_result"
+    assert "gen_ai.tool.call.result" not in span.attributes
+    duration.labels.assert_not_called()
 
 
 @pytest.mark.asyncio

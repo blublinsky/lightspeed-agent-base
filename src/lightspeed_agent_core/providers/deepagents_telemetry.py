@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from collections.abc import Mapping
@@ -412,6 +413,9 @@ def _create_generation_callback(
 
         async def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
             del kwargs
+            if isinstance(error, asyncio.CancelledError):
+                # Invocation cleanup closes unfinished tools without duration evidence.
+                return
             entry = self._tool_spans.pop(run_id, None)
             if entry is None:
                 return

@@ -78,7 +78,7 @@ def create_bedrock_model(
     parameters: ModelParameters,
     reasoning_config: dict[str, Any] | None = None,
 ) -> BaseChatModel:
-    """Construct an Anthropic Bedrock model with static or refreshable AWS credentials."""
+    """Construct an Anthropic Bedrock model with IAM or a Bedrock API token."""
     from lightspeed_agent_core.providers.cloud_credentials import configure_bedrock_credentials
     from lightspeed_agent_core.providers.model_config import (
         BedrockCredentialSource,
@@ -91,15 +91,34 @@ def create_bedrock_model(
     from anthropic import AnthropicBedrock, AsyncAnthropicBedrock
     from langchain_aws import ChatAnthropicBedrock
 
-    client_class, async_client_class, client_kwargs, credential_kwargs = (
-        configure_bedrock_credentials(
-            credential_source,
-            provider.region,
-            AnthropicBedrock,
-            AsyncAnthropicBedrock,
-            client_kwargs={"base_url": parameters.base_url},
+    if bool(credential_source.access_key_id) != bool(credential_source.secret_access_key):
+        raise ValueError(
+            "Anthropic Bedrock received an incomplete AWS key pair; configure both keys"
         )
-    )
+
+    client_class: Any = AnthropicBedrock
+    async_client_class: Any = AsyncAnthropicBedrock
+    client_kwargs: dict[str, Any] = {"base_url": parameters.base_url}
+    if (
+        parameters.api_key
+        and not credential_source.access_key_id
+        and not credential_source.role_arn
+    ):
+        client_kwargs["api_key"] = parameters.api_key
+        # Explicit None suppresses LangChain's environment-backed IAM defaults.
+        credential_kwargs: dict[str, Any] = dict(
+            aws_access_key_id=None, aws_secret_access_key=None, aws_session_token=None
+        )
+    else:
+        client_class, async_client_class, client_kwargs, credential_kwargs = (
+            configure_bedrock_credentials(
+                credential_source,
+                provider.region,
+                client_class,
+                async_client_class,
+                client_kwargs=client_kwargs,
+            )
+        )
 
     # The integration has no stable HTTPX injection point; keep the native-client
     # override aligned with the installed Anthropic SDK.

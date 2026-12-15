@@ -1599,7 +1599,29 @@ async def test_mantle_async_signing_refreshes_credentials_off_event_loop() -> No
     assert all(thread != event_loop_thread for thread in snapshots)
 
 
-def test_mantle_sends_signed_responses_request(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("key_field", ["access_key_id", "secret_access_key"])
+def test_mantle_rejects_incomplete_iam_even_with_bearer(key_field: str) -> None:
+    from lightspeed_agent_core.providers.model_config import (
+        BedrockCredentialSource,
+        BedrockProviderParameters,
+    )
+    from lightspeed_agent_core.providers.models import openai
+
+    with pytest.raises(ValueError, match="incomplete AWS key pair"):
+        openai.create_mantle_openai_model(
+            ModelParameters(
+                model="openai.gpt-6-luna",
+                provider=BedrockProviderParameters(region="us-west-2"),
+                credentials=BedrockCredentialSource(**{key_field: "synthetic"}),
+                api_key="synthetic-bearer",
+            )
+        )
+
+
+@pytest.mark.parametrize("use_iam", [True, False])
+def test_mantle_authenticates_responses_request(
+    monkeypatch: pytest.MonkeyPatch, use_iam: bool
+) -> None:
     from lightspeed_agent_core.providers.model_config import (
         BedrockCredentialSource,
         BedrockProviderParameters,
@@ -1611,9 +1633,13 @@ def test_mantle_sends_signed_responses_request(monkeypatch: pytest.MonkeyPatch) 
         assert str(request.url) == "https://mantle.example.test/openai/v1/responses"
         assert json.loads(request.content)["model"] == "openai.gpt-6-luna"
         authorization = request.headers["Authorization"]
-        assert authorization.startswith("AWS4-HMAC-SHA256 Credential=test-access/")
-        assert "/us-west-2/bedrock/aws4_request" in authorization
-        assert request.headers["X-Amz-Security-Token"] == "test-session"
+        if use_iam:
+            assert authorization.startswith("AWS4-HMAC-SHA256 Credential=test-access/")
+            assert "/us-west-2/bedrock/aws4_request" in authorization
+            assert request.headers["X-Amz-Security-Token"] == "test-session"
+        else:
+            assert authorization == "Bearer test-bearer"
+            assert "X-Amz-Security-Token" not in request.headers
         return httpx.Response(200, json={"id": "resp_test", "output": []})
 
     monkeypatch.setattr(
@@ -1627,10 +1653,11 @@ def test_mantle_sends_signed_responses_request(monkeypatch: pytest.MonkeyPatch) 
             base_url="https://mantle.example.test/",
             provider=BedrockProviderParameters(region="us-west-2"),
             credentials=BedrockCredentialSource(
-                access_key_id="test-access",
-                secret_access_key="test-secret",  # noqa: S106
-                session_token="test-session",  # noqa: S106
+                access_key_id="test-access" if use_iam else "",
+                secret_access_key="test-secret" if use_iam else "",
+                session_token="test-session" if use_iam else None,
             ),
+            api_key="test-bearer",
         )
     )
     model.root_client.responses.create(model="openai.gpt-6-luna", input="test")  # type: ignore[attr-defined]

@@ -200,10 +200,16 @@ def create_mantle_openai_model(
         raise ValueError("Mantle requires an HTTPS endpoint without credentials, query or fragment")
     if not endpoint.endswith("/openai/v1"):
         endpoint += "/openai/v1"
-    auth = MantleAuth(create_bedrock_credentials(source, region), region)
+    if bool(source.access_key_id) != bool(source.secret_access_key):
+        raise ValueError("Mantle received an incomplete AWS key pair; configure both keys")
+    auth = None
+    if source.access_key_id and source.secret_access_key:
+        auth = MantleAuth(create_bedrock_credentials(source, region), region)
+    elif not parameters.api_key:
+        raise ValueError("Mantle requires an AWS key pair or a Bedrock API token")
     return ChatOpenAI(
         model=parameters.model,
-        api_key="unused",  # type: ignore[arg-type]
+        api_key="unused" if auth is not None else parameters.api_key,  # type: ignore[arg-type]
         base_url=endpoint,
         use_responses_api=True,
         output_version="responses/v1",
