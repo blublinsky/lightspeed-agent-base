@@ -185,9 +185,12 @@ class MantleAuth(httpx.Auth):
 def create_mantle_openai_model(
     parameters: ModelParameters, reasoning_config: dict[str, Any] | None = None
 ) -> BaseChatModel:
-    """Construct the OpenAI model without requiring OpenAI credentials."""
+    """Construct a Bedrock gateway model without requiring OpenAI credentials."""
     from langchain_openai import ChatOpenAI
 
+    responses = parameters.model.startswith("openai.")
+    if not responses and not parameters.base_url:
+        raise ValueError("Bedrock Chat Completions requires a configured endpoint")
     source, provider = parameters.credentials, parameters.provider
     if not isinstance(source, BedrockCredentialSource) or not isinstance(
         provider, BedrockProviderParameters
@@ -198,8 +201,9 @@ def create_mantle_openai_model(
     url = httpx.URL(endpoint)
     if url.scheme != "https" or not url.host or url.userinfo or url.query or url.fragment:
         raise ValueError("Mantle requires an HTTPS endpoint without credentials, query or fragment")
-    if not endpoint.endswith("/openai/v1"):
-        endpoint += "/openai/v1"
+    suffix = "/openai/v1" if responses else "/v1"
+    if not endpoint.endswith(suffix):
+        endpoint += suffix
     if bool(source.access_key_id) != bool(source.secret_access_key):
         raise ValueError("Mantle received an incomplete AWS key pair; configure both keys")
     auth = None
@@ -211,12 +215,16 @@ def create_mantle_openai_model(
         model=parameters.model,
         api_key="unused" if auth is not None else parameters.api_key,  # type: ignore[arg-type]
         base_url=endpoint,
-        use_responses_api=True,
-        output_version="responses/v1",
+        use_responses_api=responses,
+        output_version="responses/v1" if responses else "v1",
         max_completion_tokens=parameters.max_output_tokens,
         http_client=create_http_client(auth=auth),
         http_async_client=create_async_http_client(auth=auth),
-        **_responses_reasoning_kwargs(reasoning_config),
+        **(
+            _responses_reasoning_kwargs(reasoning_config)
+            if responses
+            else _chat_completions_reasoning_kwargs(reasoning_config)
+        ),
     )
 
 

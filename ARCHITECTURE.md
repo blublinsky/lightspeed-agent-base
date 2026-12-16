@@ -107,7 +107,7 @@ Continue resumes the checkpoint from its pending step with a fresh step allowanc
 ## Distribution
 
 The core is developed and released independently of its hosts. Releases are
-explicit, versioned source distributions attached to GitHub releases. Consumers
+explicit, versioned source distributions published to PyPI. Consumers
 adopt a release on their own schedule by pinning its HTTPS URL and SHA-256;
 merging a core change does not update either host. See
 [Versioning and releases](AGENTS.md#versioning-and-releases) for the procedure.

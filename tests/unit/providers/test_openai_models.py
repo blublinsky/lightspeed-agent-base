@@ -1619,8 +1619,9 @@ def test_mantle_rejects_incomplete_iam_even_with_bearer(key_field: str) -> None:
 
 
 @pytest.mark.parametrize("use_iam", [True, False])
-def test_mantle_authenticates_responses_request(
-    monkeypatch: pytest.MonkeyPatch, use_iam: bool
+@pytest.mark.parametrize("responses", [True, False])
+def test_bedrock_gateway_authenticates_request(
+    monkeypatch: pytest.MonkeyPatch, use_iam: bool, responses: bool
 ) -> None:
     from lightspeed_agent_core.providers.model_config import (
         BedrockCredentialSource,
@@ -1628,10 +1629,13 @@ def test_mantle_authenticates_responses_request(
     )
     from lightspeed_agent_core.providers.models import openai
 
+    model_id = "openai.gpt-6-luna" if responses else "amazon.nova-pro-v1:0"
+    path = "/openai/v1/responses" if responses else "/v1/chat/completions"
+
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
-        assert str(request.url) == "https://mantle.example.test/openai/v1/responses"
-        assert json.loads(request.content)["model"] == "openai.gpt-6-luna"
+        assert str(request.url) == f"https://mantle.example.test{path}"
+        assert json.loads(request.content)["model"] == model_id
         authorization = request.headers["Authorization"]
         if use_iam:
             assert authorization.startswith("AWS4-HMAC-SHA256 Credential=test-access/")
@@ -1647,9 +1651,15 @@ def test_mantle_authenticates_responses_request(
         "create_http_client",
         lambda **kwargs: httpx.Client(transport=httpx.MockTransport(handle), **kwargs),
     )
-    model = openai.create_mantle_openai_model(
-        ModelParameters(
-            model="openai.gpt-6-luna",
+    from lightspeed_agent_core.providers.model_config import ResolvedModelFamily
+    from lightspeed_agent_core.providers.model_router import resolve_model_route
+
+    route = resolve_model_route(
+        model_family=ResolvedModelFamily(
+            "anthropic" if responses else "openai",
+            (),
+            hosting="bedrock",
+            model=model_id,
             base_url="https://mantle.example.test/",
             provider=BedrockProviderParameters(region="us-west-2"),
             credentials=BedrockCredentialSource(
@@ -1660,4 +1670,12 @@ def test_mantle_authenticates_responses_request(
             api_key="test-bearer",
         )
     )
-    model.root_client.responses.create(model="openai.gpt-6-luna", input="test")  # type: ignore[attr-defined]
+    assert route.route == ("bedrock/mantle" if responses else "bedrock/openai-compatible")
+    model = route.create_model(route.model_parameters, None)
+    assert model.use_responses_api is responses  # type: ignore[attr-defined]
+    if responses:
+        model.root_client.responses.create(model=model_id, input="test")  # type: ignore[attr-defined]
+    else:
+        model.root_client.chat.completions.create(  # type: ignore[attr-defined]
+            model=model_id, messages=[{"role": "user", "content": "test"}]
+        )

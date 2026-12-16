@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Open a version-bump PR without modifying the caller's checkout."""
 
+import json
 import os
 import re
 import subprocess
 import tomllib
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.request import urlopen
 
 REPO = "openshift/lightspeed-agent-base"
 
@@ -16,6 +18,23 @@ def version_parts(version: str) -> tuple[int, int, int]:
         raise ValueError("Expected a stable version in MAJOR.MINOR.PATCH format")
     major, minor, patch = (int(part) for part in version.split("."))
     return major, minor, patch
+
+
+def latest_pypi_version() -> str:
+    """Return the highest stable version with a published PyPI file."""
+    with urlopen("https://pypi.org/pypi/lightspeed-agent-base/json", timeout=15) as response:
+        releases = json.load(response)["releases"]
+    stable = []
+    for version, files in releases.items():
+        if not files:
+            continue
+        try:
+            stable.append(version_parts(version))
+        except ValueError:
+            continue
+    if not stable:
+        raise ValueError("No published stable PyPI releases found")
+    return ".".join(map(str, max(stable)))
 
 
 def next_version(current: str, requested: str) -> str:
@@ -50,11 +69,11 @@ def main() -> None:
         project = checkout / "pyproject.toml"
         before = project.read_text(encoding="utf-8")
         current = tomllib.loads(before)["project"]["version"]
-        version = next_version(current, os.environ.get("RELEASE_VERSION", ""))
+        version = next_version(latest_pypi_version(), os.environ.get("RELEASE_VERSION", ""))
+        if version == current:
+            raise ValueError(f"Project version is already {version}; use an explicit version bump")
         tag = f"v{version}"
         branch = f"release/{tag}"
-        if run("git", "ls-remote", "--tags", upstream, f"refs/tags/{tag}", capture=True):
-            raise ValueError(f"{tag} is already tagged")
         if run(
             "gh",
             "pr",

@@ -72,6 +72,10 @@ def _validate_response(response: Any, *, structured: bool = False) -> None:
         # Validate a mirrored value through the stop_reason allowlist below.
         if finish == stop and finish in ("end_turn", "stop_sequence", "tool_use"):
             finish = None
+        # Treat "completed" as a mirrored finish reason only when the response
+        # status also confirms completion.
+        if finish == status == "completed":
+            finish = None
         for value, allowed in (
             (
                 finish,

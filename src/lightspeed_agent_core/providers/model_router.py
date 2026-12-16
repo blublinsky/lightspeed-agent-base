@@ -72,6 +72,28 @@ def resolve_model_route(
     match model_family.name:
         case "openai":
             match model_family.hosting:
+                case "bedrock":
+                    from lightspeed_agent_core.providers.models.openai import (
+                        create_mantle_openai_model,
+                        openai_compatible_structured_output_schema,
+                    )
+
+                    return ResolvedModelRoute(
+                        route="bedrock/openai-compatible",
+                        model=effective_model,
+                        create_model=create_mantle_openai_model,
+                        model_parameters=ModelParameters(
+                            model=effective_model,
+                            base_url=model_family.base_url,
+                            provider=model_family.provider,
+                            credentials=model_family.credentials,
+                            api_key=model_family.api_key,
+                        ),
+                        telemetry_provider="aws.bedrock",
+                        structured_output_method="json_schema",
+                        structured_output_schema_mode="raw_json_schema",
+                        translate_output_schema=openai_compatible_structured_output_schema,
+                    )
                 case "azure":
                     from lightspeed_agent_core.providers.models.openai import (
                         azure_structured_output_schema,

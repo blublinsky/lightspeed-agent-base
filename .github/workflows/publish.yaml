@@ -1,88 +1,104 @@
-name: Publish sdist
+name: Publish verified Quay sdist
 
 on:
-  push:
-    branches: [main]
-    paths: [pyproject.toml]
+  workflow_dispatch:
+    inputs:
+      oci_ref:
+        description: Immutable Quay artifact reference (repository@sha256:digest)
+        required: true
+        type: string
+      sdist_sha256:
+        description: SHA-256 of the sdist validated by Service and Sandbox
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: publish-${{ github.sha }}
+  group: publish-pypi
   cancel-in-progress: false
 
 jobs:
-  build:
-    if: github.repository == 'openshift/lightspeed-agent-base'
+  verify:
+    if: github.repository == 'openshift/lightspeed-agent-base' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    outputs:
-      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Check release version
-        id: version
+      - uses: oras-project/setup-oras@v1
+      - name: Fetch and verify the tested sdist
         env:
-          BEFORE: ${{ github.event.before }}
+          OCI_REF: ${{ inputs.oci_ref }}
+          SDIST_SHA256: ${{ inputs.sdist_sha256 }}
         run: |
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-          git show "$BEFORE:pyproject.toml" > "$RUNNER_TEMP/previous-project.toml"
-          python3 - "$RUNNER_TEMP/previous-project.toml" <<'PY'
+          set -euo pipefail
+          [[ "$OCI_REF" =~ ^quay\.io/openshift-lightspeed/ols-operator-artifacts@sha256:[a-f0-9]{64}$ ]]
+          [[ "$SDIST_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          archive_dir=$(mktemp -d)
+          trap 'rm -rf "$archive_dir"' EXIT
+          oras pull -o "$archive_dir" "$OCI_REF"
+          python3 - "$archive_dir" <<'PY'
+          import hashlib
           import os
           import runpy
+          import shutil
           import sys
+          import tarfile
           import tomllib
+          from email.parser import BytesParser
           from pathlib import Path
 
-          previous = tomllib.loads(Path(sys.argv[1]).read_text())["project"]["version"]
-          current = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
-          if current != previous:
-              runpy.run_path("scripts/prepare-release.py")["next_version"](previous, current)
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                  print(f"version={current}", file=output)
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          version = project["version"]
+          release = runpy.run_path("scripts/prepare-release.py")
+          release["next_version"](release["latest_pypi_version"](), version)
+          (archive,) = Path(sys.argv[1]).glob("*.tar.gz")
+          root = f"lightspeed_agent_base-{version}"
+          if archive.name != f"{root}.tar.gz":
+              raise SystemExit("Sdist filename does not match the release version")
+          with archive.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          if digest != os.environ["SDIST_SHA256"]:
+              raise SystemExit("Sdist SHA-256 does not match the tested archive")
+          with tarfile.open(archive) as tar:
+              metadata = BytesParser().parse(tar.extractfile(f"{root}/PKG-INFO"))
+          if metadata["Name"] != project["name"] or metadata["Version"] != version:
+              raise SystemExit("Sdist package metadata does not match the release")
+          destination = Path(os.environ["RUNNER_TEMP"]) / "verified-sdist"
+          destination.mkdir()
+          shutil.copyfile(archive, destination / archive.name)
           PY
-      - uses: astral-sh/setup-uv@v10.4.2
-        if: steps.version.outputs.version != ''
-        with:
-          version: '0.13.13'
-      - name: Verify exact sdist
-        if: steps.version.outputs.version != ''
-        run: make check-sdist
       - uses: actions/upload-artifact@v7
-        if: steps.version.outputs.version != ''
         with:
           name: verified-sdist
-          path: dist/lightspeed_agent_base-${{ steps.version.outputs.version }}.tar.gz
+          path: ${{ runner.temp }}/verified-sdist/*.tar.gz
           if-no-files-found: error
           overwrite: true
 
   publish:
-    needs: build
-    if: needs.build.outputs.version != ''
+    needs: verify
     runs-on: ubuntu-26.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/lightspeed-agent-base/
     permissions:
-      contents: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: verified-sdist
           path: dist
-      - name: Tag and publish verified sdist
+      - name: Recheck sdist SHA-256 before publishing
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.build.outputs.version }}
+          SDIST_SHA256: ${{ inputs.sdist_sha256 }}
         run: |
-          tag="v$VERSION"
-          if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
-            gh api --method POST "repos/$GH_REPO/git/refs" \
-              -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
-          fi
-          python3 scripts/publish-sdist.py "$tag" "$GITHUB_SHA" \
-            "dist/lightspeed_agent_base-$VERSION.tar.gz"
+          set -euo pipefail
+          set -- dist/*.tar.gz
+          [[ "$#" -eq 1 && -f "$1" ]]
+          printf '%s  %s\n' "$SDIST_SHA256" "$1" | sha256sum -c -
+      - name: Publish verified sdist to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

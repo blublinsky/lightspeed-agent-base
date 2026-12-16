@@ -23,8 +23,8 @@ def test_rejects_old_or_nonstable_versions(requested: str) -> None:
         runpy.run_path(str(SCRIPT))["next_version"]("0.2.3", requested)
 
 
-@pytest.mark.parametrize("already_exists", [None, "tag", "pr"])
-def test_prepare_release_uses_upstream_version_and_only_pushes_release_branch(
+@pytest.mark.parametrize("already_exists", [None, "pr"])
+def test_prepare_release_uses_pypi_version_and_only_pushes_release_branch(
     monkeypatch: pytest.MonkeyPatch, already_exists: str | None
 ) -> None:
     main = runpy.run_path(str(SCRIPT))["main"]
@@ -38,10 +38,8 @@ def test_prepare_release_uses_upstream_version_and_only_pushes_release_branch(
         if args[:2] == ("git", "clone"):
             assert args[-2] == "https://github.com/openshift/lightspeed-agent-base.git"
             (Path(args[-1]) / "pyproject.toml").write_text(
-                '[project]\nversion = "0.2.3"\n', encoding="utf-8"
+                '[project]\nversion = "0.3.0"\n', encoding="utf-8"
             )
-        if args[:2] == ("git", "ls-remote") and already_exists == "tag":
-            return "refs/tags/v0.2.4"
         if args[:3] == ("gh", "pr", "list") and already_exists == "pr":
             return "https://github.com/openshift/lightspeed-agent-base/pull/1"
         if args == ("uv", "lock"):
@@ -52,6 +50,7 @@ def test_prepare_release_uses_upstream_version_and_only_pushes_release_branch(
 
     monkeypatch.delenv("RELEASE_VERSION", raising=False)
     monkeypatch.setitem(main.__globals__, "run", fake_run)
+    monkeypatch.setitem(main.__globals__, "latest_pypi_version", lambda: "0.2.3")
     if already_exists:
         with pytest.raises(ValueError, match="already"):
             main()

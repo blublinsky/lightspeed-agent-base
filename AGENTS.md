@@ -9,13 +9,12 @@ adding wrappers to preserve obsolete call patterns.
 The repo uses Python 3.12 and `uv`.
 
 ```bash
-make install  # Install from uv.lock, including provider and test extras
-make test     # Run unit tests; write coverage and JUnit XML to tests/test_results
-make verify   # Check formatting, lint, and types
-make format   # Apply formatting and safe lint fixes
-make lock     # Refresh uv.lock after dependency changes
-make build       # Build the wheel and source distribution
-make check-sdist # Verify clean installs, then save the tested archive to dist/
+make help      # List all targets
+make install   # Install locked runtime and development dependencies
+make test      # Run unit tests
+make verify    # Check formatting, lint, and types
+make format    # Apply formatting and safe lint fixes
+make lock      # Refresh uv.lock after dependency changes
 ```
 
 Codecov uploads run only in supported Prow jobs with repository credentials.
@@ -48,12 +47,9 @@ Local tests do not upload. Never put credentials in code, fixtures, or logs.
 
 ## Versioning and releases
 
-Ordinary changes do not bump the version. When ready to release, open a PR that
-updates `project.version` in `pyproject.toml` and refreshes `uv.lock`. Tag the
-merged commit with the matching `v<version>`. Release CI must reject a tag that
-does not match the package version. Consumers adopt releases in separate PRs by
-updating their pinned sdist URL and SHA-256. See [RELEASING.md](RELEASING.md)
-for the Konflux checks and `make publish` release procedure.
+Do not change the package version, create tags, or publish artifacts unless
+explicitly asked. Release targets (`make publish`, `make publish-pypi`, and
+`make publish-pypi-from-quay`) are documented in [RELEASING.md](RELEASING.md).
 
 ## Git and PR workflow
 

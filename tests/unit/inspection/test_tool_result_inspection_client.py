@@ -194,6 +194,11 @@ async def test_classifier_uses_function_calling_when_model_supports_structured_o
         ({"response_metadata": {"finish_reason": "content_filter"}}, "refusal"),
         ({"response_metadata": {"finish_reason": "SAFETY"}}, "refusal"),
         ({"response_metadata": {"finish_reason": "RAW-UNKNOWN-STATUS"}}, "invalid_envelope"),
+        ({"response_metadata": {"finish_reason": "completed"}}, "invalid_envelope"),
+        (
+            {"response_metadata": {"finish_reason": "completed", "status": "incomplete"}},
+            "incomplete_response",
+        ),
         (
             {"response_metadata": {"finish_reason": "end_turn", "stop_reason": "stop_sequence"}},
             "invalid_envelope",
@@ -272,6 +277,7 @@ async def test_classifier_checks_raw_safety_metadata_even_for_parsed_decisions(
         {"finish_reason": "end_turn", "stop_reason": "end_turn"},
         {"finish_reason": "stop_sequence", "stop_reason": "stop_sequence"},
         {"status": "completed"},
+        {"finish_reason": "completed", "status": "completed"},
     ],
 )
 async def test_classifier_preserves_completed_native_function_decisions(
